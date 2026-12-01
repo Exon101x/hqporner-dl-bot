@@ -7,3 +7,8 @@ __pycache__/
 bot_data.json
 downloads/
 *.log
+user_thumbs/
+.bot_data.json.tmp.*
+*.db
+*.db-wal
+*.db-shm
