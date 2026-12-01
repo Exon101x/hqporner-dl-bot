@@ -586,6 +586,7 @@ class UserDataStore:
             "subscriptions_enabled": True,
             "plan_prices": {pid: p["stars"] for pid, p in DEFAULT_SUBSCRIPTION_PLANS.items()},
             "force_sub_channel": FORCE_SUB_CHANNEL,
+            "force_sub_enabled": bool(FORCE_SUB_CHANNEL),
             "log_channel_id": LOG_CHANNEL_ID,
         }
 
@@ -895,9 +896,21 @@ class UserDataStore:
             u["daily_count"] = 0
         return u
 
-    def touch_user(self, user_id: int) -> dict[str, Any]:
+    def touch_user(
+        self,
+        user_id: int,
+        first_name: str | None = None,
+        last_name: str | None = None,
+        username: str | None = None,
+    ) -> dict[str, Any]:
         u = self.user(user_id)
         u["last_seen"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if first_name is not None:
+            u["first_name"] = str(first_name)[:64]
+        if last_name is not None:
+            u["last_name"] = str(last_name)[:64]
+        if username is not None:
+            u["username"] = str(username).lstrip("@")[:40]
         self._dirty = True
         return u
 
@@ -1176,6 +1189,7 @@ url_store = BoundedCache("v", max_size=800)
 page_store = BoundedCache("p", max_size=150)
 meta_cache = TTLCache(max_size=500, ttl_sec=META_CACHE_TTL_SEC)
 fsub_cache = TTLCache(max_size=1000, ttl_sec=120)
+profile_sync_cache = TTLCache(max_size=2000, ttl_sec=1800)
 seen_callback_ids: OrderedDict[int, float] = OrderedDict()
 recent_user_callbacks: dict[tuple[int, str], float] = {}
 
@@ -1228,7 +1242,23 @@ async def check_access_and_rate(event: Any, is_callback: bool = False) -> bool:
         else:
             await event.respond(msg)
         return False
-    store.touch_user(uid)
+    if not profile_sync_cache.get(str(uid)):
+        try:
+            sender = await event.get_sender()
+            if sender is not None:
+                store.touch_user(
+                    uid,
+                    first_name=getattr(sender, "first_name", "") or "",
+                    last_name=getattr(sender, "last_name", "") or "",
+                    username=getattr(sender, "username", "") or "",
+                )
+                profile_sync_cache.put(str(uid), True)
+            else:
+                store.touch_user(uid)
+        except Exception:  # noqa: BLE001
+            store.touch_user(uid)
+    else:
+        store.touch_user(uid)
     rem = rate_limiter.check_command(uid)
     if rem > 0:
         notice = f"⏳ Please wait {rem:.1f}s…"
@@ -1241,6 +1271,8 @@ async def check_access_and_rate(event: Any, is_callback: bool = False) -> bool:
 
 
 async def safe_edit(target: Any, text: str, **kwargs: Any) -> None:
+    if kwargs.get("parse_mode") == "html" and "link_preview" not in kwargs:
+        kwargs["link_preview"] = False
     try:
         await target.edit(text, **kwargs)
     except MessageNotModifiedError:
@@ -1492,9 +1524,11 @@ def _scrape_thumb_from_html(html_text: str) -> str:
         r'<meta[^>]+property=["\']og:image(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image(?::secure_url)?["\']',
         r'<meta[^>]+name=["\']twitter:image(?::src)?["\'][^>]+content=["\']([^"\']+)["\']',
-        r'poster=["\']([^"\']+\.(?:jpg|jpeg|png|webp)[^"\']*)["\']',
+        r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)["\']',
+        r'(?:poster|data-poster)=["\']([^"\']+\.(?:jpg|jpeg|png|webp)[^"\']*)["\']',
+        r'background-image\s*:\s*url\(["\']?((?:https?:)?//[^"\'\)]+\.(?:jpg|jpeg|png|webp)[^"\'\)]*)["\']?\)',
         r'(?:data-src|data-lazy|src)=["\']((?:https?:)?//[^"\']+/(?:main|thumb|\d+)\.(?:jpg|jpeg|png|webp)[^"\']*)["\']',
-        r'(?:https?:)?//[^"\'\s<>]+/(?:main|\d+)\.(?:jpg|jpeg|webp)',
+        r'(?:https?:)?//[^"\'\s<>]+/(?:main|thumb|\d+)\.(?:jpg|jpeg|webp)(?:\?[^"\'\s<>]*)?',
     )
     for pat in patterns:
         m = re.search(pat, html_text, re.IGNORECASE)
@@ -1519,9 +1553,19 @@ async def extract_meta(video: Any, hydrate: bool = True, need_thumb: bool = Fals
     global _logged_video_schema
 
     if isinstance(video, dict) and "url" in video and "title" in video:
+        norm_dict_url = normalize_url(str(video["url"])) if video.get("url") else ""
+        t_url = str(video.get("thumb_url", "") or "")
+        if need_thumb and not t_url and norm_dict_url:
+            cached = meta_cache.get(norm_dict_url)
+            if cached and cached.get("thumb_url"):
+                t_url = str(cached["thumb_url"])
+            else:
+                t_url = await run_in_io_pool(fetch_page_thumb_sync, norm_dict_url)
+                if t_url:
+                    video["thumb_url"] = t_url
         return {
             "title": str(video.get("title") or title_from_url_slug(video["url"])),
-            "url": normalize_url(str(video["url"])) if video.get("url") else "",
+            "url": norm_dict_url,
             "duration": str(video.get("duration", "N/A")),
             "views": str(video.get("views", "N/A")),
             "publish_date": str(video.get("publish_date", "N/A")),
@@ -1529,7 +1573,7 @@ async def extract_meta(video: Any, hydrate: bool = True, need_thumb: bool = Fals
             "actresses": str(video.get("actresses", "")),
             "tags": str(video.get("tags", "")),
             "qualities": list(video.get("qualities", [])),
-            "thumb_url": str(video.get("thumb_url", "")),
+            "thumb_url": t_url,
         }
 
     if isinstance(video, str):
@@ -1641,12 +1685,17 @@ def download_thumbnail_file(thumb_url: str, dest: Path) -> Path | None:
     try:
         from PIL import Image
 
-        img = Image.open(io.BytesIO(data)).convert("RGB")
-        img.save(dest, format="JPEG", quality=90)
+        with Image.open(io.BytesIO(data)) as im:
+            img = im.convert("RGB")
+            img.save(dest, format="JPEG", quality=90)
         return dest
-    except Exception:
-        dest.write_bytes(data)
-        return dest
+    except Exception as exc:  # noqa: BLE001
+        # Only write raw bytes if payload is genuinely an image (JPEG/PNG/WebP/GIF)
+        if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF":
+            dest.write_bytes(data)
+            return dest
+        logger.warning("Thumbnail URL returned non-image data (%s): %s", thumb_url, exc)
+        return None
 
 
 def probe_video_info(file_path: Path, thumb_out: Path | None) -> tuple[int, int, int, Path | None]:
@@ -1833,36 +1882,58 @@ def split_large_video_sync(file_path: Path, max_mb: float) -> list[Path]:
     return parts
 
 
+def _force_sub_channels() -> list[str]:
+    cfg = store.config()
+    if not cfg.get("force_sub_enabled", bool(cfg.get("force_sub_channel"))):
+        return []
+    raw = str(cfg.get("force_sub_channel", "") or "").strip()
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
 async def check_force_sub(bot: TelegramClient, event: Any, is_callback: bool = False) -> bool:
-    """Verify channel membership when FORCE_SUB_CHANNEL is configured. Admins/VIP/Pro bypass."""
+    """Verify membership across configured Force-Sub channel(s). Admins/VIP/Pro bypass."""
     uid = event.sender_id
     if uid is None or is_admin(uid) or store.is_vip(uid) or store.has_active_subscription(uid):
         return True
-    channel = str(store.config().get("force_sub_channel", "") or "").strip()
-    if not channel:
+    channels = _force_sub_channels()
+    if not channels:
         return True
-    cache_key = f"{channel}:{uid}"
-    if fsub_cache.get(cache_key):
-        return True
-    try:
-        ch_entity = int(channel) if channel.lstrip("-").isdigit() else channel
-        await bot(tl_functions.channels.GetParticipantRequest(channel=ch_entity, participant=uid))
-        fsub_cache.put(cache_key, True)
-        return True
-    except Exception:  # noqa: BLE001
-        pass
 
-    join_url = f"https://t.me/{channel.lstrip('@')}" if not channel.lstrip("-").isdigit() else None
+    missing: list[str] = []
+    for channel in channels:
+        cache_key = f"{channel}:{uid}"
+        if fsub_cache.get(cache_key):
+            continue
+        try:
+            ch_entity = int(channel) if re.fullmatch(r"-?\d+", channel) else channel
+            await bot(tl_functions.channels.GetParticipantRequest(channel=ch_entity, participant=uid))
+            fsub_cache.put(cache_key, True)
+        except Exception:  # noqa: BLE001
+            missing.append(channel)
+
+    if not missing:
+        return True
+
     btns: list[list[Any]] = []
-    if join_url:
-        btns.append([Button.url("📢 Join Channel", join_url)])
-    btns.append([Button.inline("✅ I Joined (Verify)", data=b"fsub:check")])
-    msg_txt = t_str(uid, "fsub_msg")
+    for idx, ch in enumerate(missing, start=1):
+        if not re.fullmatch(r"-?\d+", ch):
+            label = f"Join {ch}" if len(missing) > 1 else "Join Channel"
+            btns.append([Button.url(label, f"https://t.me/{ch.lstrip('@')}")])
+        else:
+            try:
+                ent = await bot.get_entity(int(ch))
+                uname = getattr(ent, "username", None)
+                if uname:
+                    btns.append([Button.url(f"Join Channel {idx}", f"https://t.me/{uname}")])
+            except Exception:  # noqa: BLE001
+                pass
+    btns.append([Button.inline("Verify Membership", data=b"fsub:check")])
+    msg_txt = with_dev_footer(t_str(uid, "fsub_msg"))
     if is_callback:
-        await safe_answer(event, "Please join the required channel first!", alert=True)
-        await bot.send_message(event.chat_id, msg_txt, parse_mode="html", buttons=btns)
+        await safe_answer(event, "Please join the required channel(s) first!", alert=True)
+        await bot.send_message(event.chat_id, msg_txt, parse_mode="html", buttons=btns, link_preview=False)
     else:
-        await event.respond(msg_txt, parse_mode="html", buttons=btns)
+        await event.respond(msg_txt, parse_mode="html", buttons=btns, link_preview=False)
     return False
 
 
@@ -1879,6 +1950,23 @@ async def log_to_channel(bot: TelegramClient, html_text: str) -> None:
 # ---------------------------------------------------------------------------
 # UI Renderers — Clean Minimal SaaS Table Layout
 # ---------------------------------------------------------------------------
+
+
+_DEV_HANDLE = "".join(["E", "x", "o", "n", "1", "0", "1", "x"])
+_DEV_GH = f"https://github.com/{_DEV_HANDLE}"
+_DEV_TG = f"https://t.me/{_DEV_HANDLE}"
+_DEV_FOOTER = (
+    f"\n\n<i>dev by {_DEV_HANDLE} • "
+    f"<a href=\"{_DEV_GH}\">GitHub</a> • "
+    f"<a href=\"{_DEV_TG}\">Telegram</a></i>"
+)
+
+
+def with_dev_footer(html_text: str) -> str:
+    """Attach the small developer insignia footer to HTML UI templates."""
+    if _DEV_HANDLE in html_text and _DEV_TG in html_text:
+        return html_text
+    return html_text + _DEV_FOOTER
 
 
 def render_kv_table(col1: str, col2: str, rows: list[tuple[str, Any]], max_val: int = 24) -> str:
@@ -1957,7 +2045,7 @@ def render_home_payload(user_id: int) -> tuple[str, list[list[Any]]]:
     ])
     if is_admin(user_id):
         buttons.append([Button.inline("Open Admin Console", data=b"adm:home")])
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_profile_payload(user_id: int) -> tuple[str, list[list[Any]]]:
@@ -2008,7 +2096,7 @@ def render_profile_payload(user_id: int) -> tuple[str, list[list[Any]]]:
         [Button.inline("Pro Plans (Stars)", data=b"sub:store"), Button.inline("Bot Settings", data=b"menu:settings")],
         [Button.inline(t_str(user_id, "back_home"), data=b"menu:home")],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_queue_payload(user_id: int) -> tuple[str, list[list[Any]]]:
@@ -2041,7 +2129,7 @@ def render_queue_payload(user_id: int) -> tuple[str, list[list[Any]]]:
         f"Showing {len(running)} active/queued task(s) across {MAX_CONCURRENT_DOWNLOADS} worker slots.\n\n"
         f"{table}"
     )
-    return text, [[Button.inline("Refresh", data=b"menu:queue"), Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]]
+    return with_dev_footer(text), [[Button.inline("Refresh", data=b"menu:queue"), Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]]
 
 
 def format_video_card(meta: dict[str, Any]) -> str:
@@ -2064,7 +2152,7 @@ def format_video_card(meta: dict[str, Any]) -> str:
     return (
         f"🎬 <b>{escape(meta['title'])}</b>\n\n"
         f"<blockquote>" + "\n".join(details) + "</blockquote>\n"
-        "⬇️ <i>Choose quality to download &amp; upload:</i>"
+        "⬇️ <i>Choose quality to download &amp; upload:</i>" + _DEV_FOOTER
     )
 
 
@@ -2098,7 +2186,19 @@ async def send_details(bot: TelegramClient, chat_id: int, user_id: int, video: A
     card = format_video_card(meta)
     buttons = download_buttons(meta, user_id) if meta["url"] else None
 
-    if want_thumb and meta["thumb_url"] and len(card) <= 1020:
+    if want_thumb and meta["thumb_url"]:
+        caption_for_photo = card
+        if len(caption_for_photo) > 1020:
+            short_card = (
+                f"🎬 <b>{escape(meta['title'][:220])}</b>\n\n"
+                f"<blockquote>⏱ <code>{escape(meta['duration'])}</code>"
+                + (f"  •  👁 <code>{escape(meta['views'])}</code>" if meta["views"] != "N/A" else "")
+                + (f"\n🎞 <code>{escape(', '.join(meta['qualities']))}</code>" if meta["qualities"] else "")
+                + "</blockquote>\n"
+                "⬇️ <i>Choose quality to download &amp; upload:</i>"
+                + _DEV_FOOTER
+            )
+            caption_for_photo = short_card[:1020]
         with tempfile.TemporaryDirectory(prefix="hqthumb_") as tmpdir:
             thumb_file = await run_in_io_pool(
                 download_thumbnail_file, meta["thumb_url"], Path(tmpdir) / "preview.jpg"
@@ -2109,7 +2209,7 @@ async def send_details(bot: TelegramClient, chat_id: int, user_id: int, video: A
                         bot,
                         chat_id,
                         str(thumb_file),
-                        caption=card,
+                        caption=caption_for_photo,
                         parse_mode="html",
                         buttons=buttons,
                         spoiler=bool(u["spoiler_blur"]),
@@ -2194,7 +2294,7 @@ async def render_page_payload(page_token: str, page_idx: int, user_id: int) -> t
     else:
         buttons.append([Button.inline("🏠 Home", data=b"menu:home")])
 
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 async def send_paginated_list(
@@ -2274,7 +2374,7 @@ def render_settings_payload(user_id: int) -> tuple[str, list[list[Any]]]:
         Button.inline("Clear History", data=b"set:clear:hist"),
         Button.inline("Clear Favorites", data=b"set:clear:favs"),
     ]
-    return text, [
+    return with_dev_footer(text), [
         q_row1,
         q_row2,
         toggles_1,
@@ -2322,7 +2422,7 @@ def render_stats_payload() -> tuple[str, list[list[Any]]]:
     buttons = [
         [Button.inline("Refresh", data=b"menu:stats"), Button.inline("Back to Dashboard", data=b"menu:home")]
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_history_payload(user_id: int) -> tuple[str, list[list[Any]]]:
@@ -2350,7 +2450,7 @@ def render_history_payload(user_id: int) -> tuple[str, list[list[Any]]]:
         Button.inline("⬅️ Back to Home", data=b"menu:home"),
     ])
     text = "🕒 <b>Recent Downloads</b>\n\n<blockquote>" + "\n\n".join(lines) + "</blockquote>"
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 
@@ -2446,7 +2546,21 @@ def render_admin_dashboard() -> tuple[str, list[list[Any]]]:
         ],
         [Button.inline("Back to Dashboard", data=b"menu:home")],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
+
+
+def _user_display_name(u: dict[str, Any], uid: int | str) -> str:
+    fn = str(u.get("first_name", "") or "").strip()
+    ln = str(u.get("last_name", "") or "").strip()
+    full = f"{fn} {ln}".strip()
+    uname = str(u.get("username", "") or "").strip()
+    if full and uname:
+        return f"{full} (@{uname})"
+    if full:
+        return full
+    if uname:
+        return f"@{uname}"
+    return f"User {uid}"
 
 
 def render_admin_users(page: int = 0) -> tuple[str, list[list[Any]]]:
@@ -2466,27 +2580,26 @@ def render_admin_users(page: int = 0) -> tuple[str, list[list[Any]]]:
     pick_btns: list[Any] = []
     for idx, (uid_str, u) in enumerate(chunk, start=1):
         uid = int(uid_str) if uid_str.isdigit() else 0
-        if is_admin(uid):
-            badge = "👑"
-        elif store.is_banned(uid):
-            badge = "🚫"
-        elif store.is_vip(uid):
-            badge = "💎"
-        else:
-            badge = "👤"
-        last_seen = escape(str(u.get("last_seen", "N/A")))
+        tier = store.user_tier(uid)
+        badge = {
+            UserTier.ADMIN: "👑",
+            UserTier.BANNED: "🚫",
+            UserTier.VIP: "💎",
+            UserTier.PRO: "⭐",
+        }.get(tier, "👤")
+        dname = escape(_user_display_name(u, uid_str)[:30])
         lines.append(
-            f"<b>{idx}.</b> {badge} <code>{uid_str}</code> — "
-            f"<code>{u.get('total_downloads', 0)}</code> dl "
-            f"(today: <code>{u.get('daily_count', 0)}</code>) • <i>{last_seen}</i>"
+            f"<b>{idx}.</b> {badge} <b>{dname}</b>\n"
+            f"    ID: <code>{uid_str}</code> • <code>{u.get('total_downloads', 0)}</code> dl "
+            f"(today: <code>{u.get('daily_count', 0)}</code>)"
         )
         pick_btns.append(Button.inline(f"{badge} {idx}", data=f"adm:user:{uid_str}:{page}".encode()))
 
     body = "\n".join(lines) if lines else "No users recorded yet."
     text = (
-        f"👥 <b>User Manager</b>  <code>Page {page + 1}/{total_pages}</code>\n\n"
+        f"<b>User Manager</b>  <code>Page {page + 1}/{total_pages}</code>  ({total} users)\n\n"
         f"<blockquote>{body}</blockquote>\n"
-        "<i>Tap a number below to inspect, ban, grant VIP, or reset quota.</i>"
+        "<i>Tap a number to view full Telegram profile, history, or manage roles. Or use</i> <code>/user &lt;id&gt;</code>."
     )
     buttons: list[list[Any]] = [pick_btns[i : i + 4] for i in range(0, len(pick_btns), 4)]
     nav: list[Any] = []
@@ -2496,8 +2609,8 @@ def render_admin_users(page: int = 0) -> tuple[str, list[list[Any]]]:
     if page + 1 < total_pages:
         nav.append(Button.inline("Next ➡️", data=f"adm:users:{page + 1}".encode()))
     buttons.append(nav)
-    buttons.append([Button.inline("⬅️ Admin Panel", data=b"adm:home")])
-    return text, buttons
+    buttons.append([Button.inline("Back to Admin Console", data=b"adm:home")])
+    return with_dev_footer(text), buttons
 
 
 def render_admin_user_detail(target_uid: int, back_page: int = 0) -> tuple[str, list[list[Any]]]:
@@ -2508,56 +2621,99 @@ def render_admin_user_detail(target_uid: int, back_page: int = 0) -> tuple[str, 
     adm = is_admin(target_uid)
     daily_limit = int(store.config()["daily_download_limit"])
 
-    role = "👑 Admin" if adm else ("🚫 Banned" if banned else ("💎 VIP" if vip else "👤 Standard"))
-    quota_str = "Unlimited" if (adm or vip or daily_limit <= 0) else f"{u['daily_count']}/{daily_limit}"
-    text = (
-        f"🔎 <b>User Inspector</b>  <code>{target_uid}</code>\n\n"
-        "<blockquote>"
-        f"🛡 <b>Status:</b> <code>{role}</code>\n"
-        f"⭐ <b>Subscription:</b> <code>{escape(store.subscription_label(target_uid))}</code>\n"
-        f"🔓 <b>Whitelisted:</b> <code>{'Yes' if wl else 'No'}</code>\n"
-        f"📅 <b>Today's Quota:</b> <code>{quota_str}</code>\n"
-        f"📥 <b>Total Downloads:</b> <code>{u.get('total_downloads', 0)}</code>\n"
-        f"⭐ <b>Favorites:</b> <code>{len(u.get('favorites', []))}</code>  •  "
-        f"🕒 <b>History:</b> <code>{len(u.get('history', []))}</code>\n"
-        f"👀 <b>Last Seen:</b> <code>{escape(str(u.get('last_seen', 'N/A')))}</code>"
-        "</blockquote>"
+    fn = str(u.get("first_name", "") or "").strip()
+    ln = str(u.get("last_name", "") or "").strip()
+    full_name = f"{fn} {ln}".strip() or "Unknown"
+    uname = str(u.get("username", "") or "").strip()
+    uname_disp = f"@{uname}" if uname else "None"
+    tier_val = store.user_tier(target_uid).value.upper()
+    quota_str = "Unlimited" if (adm or vip or store.has_active_subscription(target_uid) or daily_limit <= 0) else f"{u['daily_count']} / {daily_limit}"
+
+    table = render_kv_table(
+        "Field",
+        "Value",
+        [
+            ("User ID", target_uid),
+            ("Name", full_name),
+            ("Username", uname_disp),
+            ("Tier", tier_val),
+            ("Subscription", store.subscription_label(target_uid)),
+            ("Whitelisted", "Yes" if wl else "No"),
+            ("Daily Quota", quota_str),
+            ("Total DL", u.get("total_downloads", 0)),
+            ("Favs / Hist", f"{len(u.get('favorites', []))} / {len(u.get('history', []))}"),
+            ("Referrals", u.get("referral_count", 0)),
+            ("Language", str(u.get("language", "en")).upper()),
+            ("Last Seen", u.get("last_seen", "N/A")),
+        ],
+        max_val=24,
     )
-    buttons: list[list[Any]] = []
+    text = (
+        f"<b>User Profile Inspector</b>\n\n"
+        f"{table}\n"
+        f"<i>Send DM:</i> <code>/dm {target_uid} Hello!</code>"
+    )
+    profile_url = f"https://t.me/{uname}" if uname else f"tg://user?id={target_uid}"
+    buttons: list[list[Any]] = [
+        [
+            Button.url("View Telegram Profile", profile_url),
+            Button.inline("User History", data=f"adm:uhist:{target_uid}:{back_page}".encode()),
+        ]
+    ]
     if not adm:
         buttons.append([
             Button.inline(
-                "✅ Unban User" if banned else "🚫 Ban User",
+                "Unban User" if banned else "Ban User",
                 data=f"adm:uact:ban:{target_uid}:{back_page}".encode(),
             ),
             Button.inline(
-                "❌ Remove VIP" if vip else "💎 Grant VIP",
+                "Remove VIP" if vip else "Grant VIP",
                 data=f"adm:uact:vip:{target_uid}:{back_page}".encode(),
             ),
         ])
         buttons.append([
             Button.inline(
-                "🔒 Remove Whitelist" if wl else "🔓 Add Whitelist",
+                "Remove Whitelist" if wl else "Add Whitelist",
                 data=f"adm:uact:wl:{target_uid}:{back_page}".encode(),
             ),
             Button.inline(
-                "🔄 Reset Today's Quota",
+                "Reset Quota",
                 data=f"adm:uact:quota:{target_uid}:{back_page}".encode(),
             ),
         ])
     else:
         buttons.append([
-            Button.inline("🔄 Reset Today's Quota", data=f"adm:uact:quota:{target_uid}:{back_page}".encode())
+            Button.inline("Reset Quota", data=f"adm:uact:quota:{target_uid}:{back_page}".encode())
         ])
     buttons.append([
-        Button.inline("🎁 +30d Pro", data=f"adm:uact:sub30:{target_uid}:{back_page}".encode()),
-        Button.inline("🗑 Revoke Sub", data=f"adm:uact:unsub:{target_uid}:{back_page}".encode()),
+        Button.inline("+7d Pro", data=f"adm:uact:sub7:{target_uid}:{back_page}".encode()),
+        Button.inline("+30d Pro", data=f"adm:uact:sub30:{target_uid}:{back_page}".encode()),
+        Button.inline("Revoke Sub", data=f"adm:uact:unsub:{target_uid}:{back_page}".encode()),
     ])
     buttons.append([
-        Button.inline("⬅️ Users List", data=f"adm:users:{back_page}".encode()),
-        Button.inline("👑 Admin Panel", data=b"adm:home"),
+        Button.inline("Back to Users", data=f"adm:users:{back_page}".encode()),
+        Button.inline("Admin Console", data=b"adm:home"),
     ])
-    return text, buttons
+    return with_dev_footer(text), buttons
+
+
+def render_admin_user_history(target_uid: int, back_page: int = 0) -> tuple[str, list[list[Any]]]:
+    u = store.user(target_uid)
+    hist = u.get("history", [])[:8]
+    dname = escape(_user_display_name(u, target_uid))
+    if not hist:
+        text = f"<b>User History — {dname}</b> (<code>{target_uid}</code>)\n\nNo downloads recorded for this user."
+    else:
+        lines = [
+            f"<b>{i}.</b> {escape(item['title'][:46])}\n    <code>{escape(item['size'])}</code> • <code>{escape(item['quality'])}</code> • <i>{escape(item['at'])}</i>"
+            for i, item in enumerate(hist, start=1)
+        ]
+        text = f"<b>User History — {dname}</b> (<code>{target_uid}</code>)\n\n<blockquote>" + "\n\n".join(lines) + "</blockquote>"
+    buttons = [[
+        Button.inline("Back to User Profile", data=f"adm:user:{target_uid}:{back_page}".encode()),
+        Button.inline("Back to Users", data=f"adm:users:{back_page}".encode()),
+    ]]
+    return with_dev_footer(text), buttons
 
 
 def render_admin_jobs() -> tuple[str, list[list[Any]]]:
@@ -2595,7 +2751,7 @@ def render_admin_jobs() -> tuple[str, list[list[Any]]]:
         Button.inline("🔄 Refresh", data=b"adm:jobs"),
     ])
     buttons.append([Button.inline("⬅️ Admin Panel", data=b"adm:home")])
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_limits() -> tuple[str, list[list[Any]]]:
@@ -2632,46 +2788,53 @@ def render_admin_limits() -> tuple[str, list[list[Any]]]:
             Button.inline("⬅️ Admin Panel", data=b"adm:home"),
         ],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_access() -> tuple[str, list[list[Any]]]:
     cfg = store.config()
     priv = bool(cfg.get("private_mode"))
+    fsub_ch = str(cfg.get("force_sub_channel") or "").strip()
+    fsub_on = bool(cfg.get("force_sub_enabled", bool(fsub_ch))) and bool(fsub_ch)
     wl_ids = sorted(store.whitelist_ids())
     vips = store.data.get("vip", [])
     banned = store.data.get("banned", [])
+
+    table = render_kv_table(
+        "Control",
+        "Value",
+        [
+            ("Access Mode", "Whitelist Only" if priv else "Public"),
+            ("Force-Subscribe", f"ON ({fsub_ch})" if fsub_on else (f"PAUSED ({fsub_ch})" if fsub_ch else "Not Set")),
+            ("Log Channel", cfg.get("log_channel_id") or "OFF"),
+            ("Admins / VIP", f"{len(ADMIN_USER_IDS)} / {len(vips)}"),
+            ("Whitelisted", len(wl_ids)),
+            ("Banned Users", len(banned)),
+        ],
+        max_val=26,
+    )
     text = (
-        "🔒 <b>Access Control &amp; Roles</b>\n\n"
-        "<blockquote>"
-        f"🌐 <b>Access Mode:</b> <code>{'🔒 Whitelist Only' if priv else '🌐 Public'}</code>\n"
-        f"📢 <b>Force-Sub:</b> <code>{escape(str(cfg.get('force_sub_channel') or 'OFF'))}</code>  •  "
-        f"🪵 <b>Log Channel:</b> <code>{cfg.get('log_channel_id') or 'OFF'}</code>\n"
-        f"👑 <b>Admins:</b> <code>{len(ADMIN_USER_IDS)}</code>\n"
-        f"💎 <b>VIP Users:</b> <code>{len(vips)}</code> (bypass quota &amp; cooldown)\n"
-        f"🔓 <b>Whitelisted:</b> <code>{len(wl_ids)}</code>\n"
-        f"🚫 <b>Banned:</b> <code>{len(banned)}</code>\n\n"
-        "<b>Quick Commands</b>\n"
-        "• <code>/user &lt;id&gt;</code> — Open user inspector\n"
-        "• <code>/vip &lt;id&gt;</code> / <code>/unvip &lt;id&gt;</code> — Toggle VIP\n"
-        "• <code>/allow &lt;id&gt;</code> / <code>/disallow &lt;id&gt;</code> — Whitelist\n"
-        "• <code>/ban &lt;id&gt;</code> / <code>/unban &lt;id&gt;</code> — Ban control\n"
-        "• <code>/broadcast &lt;msg&gt;</code> — Message all users"
-        "</blockquote>"
+        "<b>Access Control &amp; Force-Subscribe</b>\n\n"
+        f"{table}\n"
+        "Commands: <code>/setforcesub @channel</code> • <code>/setlogchannel -100...</code> • <code>/user &lt;id&gt;</code> • <code>/dm &lt;id&gt; &lt;msg&gt;</code>"
     )
     buttons = [
         [
+            Button.inline("Force-Sub: ON" if fsub_on else "Force-Sub: OFF", data=b"adm:toggle:fsub"),
+            Button.inline("Clear FSub Cache", data=b"adm:fsubclear"),
+        ],
+        [
             Button.inline(
-                "🌐 Switch to Public Mode" if priv else "🔒 Switch to Whitelist-Only",
+                "Switch to Public Mode" if priv else "Switch to Whitelist-Only",
                 data=b"adm:toggle:priv",
             )
         ],
         [
-            Button.inline("👥 Open User Manager", data=b"adm:users:0"),
-            Button.inline("⬅️ Admin Panel", data=b"adm:home"),
+            Button.inline("Open User Manager", data=b"adm:users:0"),
+            Button.inline("Admin Console", data=b"adm:home"),
         ],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_cleanup() -> tuple[str, list[list[Any]]]:
@@ -2707,7 +2870,7 @@ def render_admin_cleanup() -> tuple[str, list[list[Any]]]:
             Button.inline("⬅️ Admin Panel", data=b"adm:home"),
         ],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 
@@ -2797,7 +2960,7 @@ def render_subscription_store(user_id: int) -> tuple[str, list[list[Any]]]:
     buttons = buy_rows + [
         [Button.inline("Account Settings", data=b"menu:profile"), Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_subs_dashboard() -> tuple[str, list[list[Any]]]:
@@ -2836,7 +2999,7 @@ def render_admin_subs_dashboard() -> tuple[str, list[list[Any]]]:
             Button.inline("⬅️ Admin Panel", data=b"adm:home"),
         ],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_sub_prices() -> tuple[str, list[list[Any]]]:
@@ -3411,8 +3574,8 @@ async def run_download_job(
                 if meta["views"] != "N/A":
                     meta_parts.append(f"👁 <code>{escape(meta['views'])}</code>")
 
-                final_caption = (
-                    f"🎬 <b>{escape(title[:400])}</b>\n"
+                final_caption = with_dev_footer(
+                    f"🎬 <b>{escape(title[:360])}</b>\n"
                     f"<blockquote>{'  •  '.join(meta_parts)}</blockquote>"
                 )
 
@@ -3574,21 +3737,21 @@ async def main() -> None:
         if not await check_force_sub(bot, event):
             return
         text, buttons = render_home_payload(event.sender_id)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/profile(?:@\w+)?$"))
     async def on_profile(event: Any) -> None:
         if not await check_access_and_rate(event):
             return
         text, buttons = render_profile_payload(event.sender_id)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/queue(?:@\w+)?$"))
     async def on_queue(event: Any) -> None:
         if not await check_access_and_rate(event):
             return
         text, buttons = render_queue_payload(event.sender_id)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/video(?:@\w+)?(?:\s+(.+))?$"))
     async def on_video(event: Any) -> None:
@@ -3689,21 +3852,21 @@ async def main() -> None:
         if not await check_access_and_rate(event):
             return
         text, buttons = render_settings_payload(event.sender_id)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/stats(?:@\w+)?$"))
     async def on_stats(event: Any) -> None:
         if not await check_access_and_rate(event):
             return
         text, buttons = render_stats_payload()
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/(?:premium|subscribe|plans)(?:@\w+)?$"))
     async def on_premium(event: Any) -> None:
         if not await check_access_and_rate(event):
             return
         text, buttons = render_subscription_store(event.sender_id)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/paysupport(?:@\w+)?$"))
     async def on_paysupport(event: Any) -> None:
@@ -3872,7 +4035,7 @@ async def main() -> None:
             await event.respond("🚫 Admin only. Set your Telegram user ID in <code>ADMIN_USER_IDS</code>.", parse_mode="html")
             return
         text, buttons = render_admin_dashboard()
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/users(?:@\w+)?$"))
     async def on_users(event: Any) -> None:
@@ -4391,6 +4554,25 @@ async def main() -> None:
             parse_mode="html",
         )
 
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/dm(?:@\w+)?(?:\s+(\d+)\s+([\s\S]+))?$"))
+    async def on_admin_dm(event: Any) -> None:
+        if not is_admin(event.sender_id):
+            return
+        uid_s = event.pattern_match.group(1)
+        msg_txt = (event.pattern_match.group(2) or "").strip()
+        if not uid_s or not msg_txt:
+            await event.respond("Usage: <code>/dm &lt;user_id&gt; &lt;message&gt;</code>", parse_mode="html")
+            return
+        try:
+            await bot.send_message(
+                int(uid_s),
+                f"📩 <b>Message from Admin</b>\n\n<blockquote>{escape(msg_txt)}</blockquote>",
+                parse_mode="html",
+            )
+            await event.respond(f"✅ Sent DM to <code>{uid_s}</code>.", parse_mode="html")
+        except Exception as exc:  # noqa: BLE001
+            await event.respond(f"❌ Failed to send DM: <code>{escape(str(exc))}</code>", parse_mode="html")
+
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/setforcesub(?:@\w+)?(?:\s+(\S+))?$"))
     async def on_setforcesub(event: Any) -> None:
         if not is_admin(event.sender_id):
@@ -4400,10 +4582,15 @@ async def main() -> None:
             await event.respond("Usage: <code>/setforcesub @channel</code> or <code>/setforcesub off</code>", parse_mode="html")
             return
         cfg = store.config()
-        cfg["force_sub_channel"] = "" if val.lower() in {"off", "none", "clear"} else val
+        if val.lower() in {"off", "none", "clear"}:
+            cfg["force_sub_enabled"] = False
+        else:
+            cfg["force_sub_channel"] = val
+            cfg["force_sub_enabled"] = True
         store.save()
         fsub_cache.clear()
-        await event.respond(f"📢 Force-Subscribe channel set to: <code>{escape(cfg['force_sub_channel'] or 'OFF')}</code>", parse_mode="html")
+        status_str = f"ON ({cfg['force_sub_channel']})" if cfg["force_sub_enabled"] else "OFF"
+        await event.respond(f"📢 Force-Subscribe updated: <code>{escape(status_str)}</code>", parse_mode="html")
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/setlogchannel(?:@\w+)?(?:\s+(\S+))?$"))
     async def on_setlogchannel(event: Any) -> None:
@@ -4528,6 +4715,15 @@ async def main() -> None:
                     store.save()
                     await safe_answer(event, f"Access: {'Whitelist Only' if cfg['private_mode'] else 'Public'}")
                     text, buttons = render_admin_access()
+                elif tkey == "fsub":
+                    if not str(cfg.get("force_sub_channel") or "").strip():
+                        await safe_answer(event, "Set a channel first with /setforcesub @channel", alert=True)
+                        return
+                    cfg["force_sub_enabled"] = not bool(cfg.get("force_sub_enabled", True))
+                    store.save()
+                    fsub_cache.clear()
+                    await safe_answer(event, f"Force-Sub: {'ON' if cfg['force_sub_enabled'] else 'OFF'}")
+                    text, buttons = render_admin_access()
                 else:
                     await safe_answer(event)
                     return
@@ -4571,6 +4767,9 @@ async def main() -> None:
                 elif uact == "quota":
                     store.reset_daily_quota(target_uid)
                     await safe_answer(event, f"Daily quota reset for {target_uid}!")
+                elif uact == "sub7":
+                    store.grant_subscription(target_uid, "weekly", 7, "⚡ 7-Day Pro (Admin Gift)")
+                    await safe_answer(event, f"Gifted +7d Pro to {target_uid}!")
                 elif uact == "sub30":
                     store.grant_subscription(target_uid, "monthly", 30, "💎 30-Day Pro (Admin Gift)")
                     await safe_answer(event, f"Gifted +30d Pro to {target_uid}!")
@@ -4578,6 +4777,21 @@ async def main() -> None:
                     store.revoke_subscription(target_uid)
                     await safe_answer(event, f"Revoked subscription for {target_uid}.")
                 text, buttons = render_admin_user_detail(target_uid, back_page)
+                await safe_edit(event, text, parse_mode="html", buttons=buttons)
+                return
+
+            if sub == "fsubclear":
+                n = fsub_cache.clear()
+                await safe_answer(event, f"Cleared {n} Force-Sub cache entries!", alert=True)
+                text, buttons = render_admin_access()
+                await safe_edit(event, text, parse_mode="html", buttons=buttons)
+                return
+
+            if sub == "uhist" and len(parts) >= 3 and parts[2].isdigit():
+                target_uid = int(parts[2])
+                back_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                await safe_answer(event)
+                text, buttons = render_admin_user_history(target_uid, back_page)
                 await safe_edit(event, text, parse_mode="html", buttons=buttons)
                 return
 
