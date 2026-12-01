@@ -23,6 +23,8 @@ import inspect
 import json
 import logging
 import os
+import platform
+import sys
 import hashlib
 import io
 import math
@@ -43,7 +45,14 @@ from telethon import Button, TelegramClient, events, functions as tl_functions, 
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 from telethon.helpers import generate_random_long
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
-from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputFile, InputFileBig
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -94,6 +103,7 @@ API_ID = int(_raw_api_id)
 MAX_UPLOAD_MB = _env_float("MAX_UPLOAD_MB", 2000.0)
 MAX_CONCURRENT_DOWNLOADS = max(1, _env_int("MAX_CONCURRENT_DOWNLOADS", 3))
 UPLOAD_WORKERS = max(1, _env_int("UPLOAD_WORKERS", 8))
+DOWNLOAD_WORKERS = max(1, _env_int("DOWNLOAD_WORKERS", 8))
 MAX_USER_CONCURRENT_DOWNLOADS = max(1, _env_int("MAX_USER_CONCURRENT_DOWNLOADS", 1))
 COMMAND_COOLDOWN_SEC = max(0.0, _env_float("COMMAND_COOLDOWN_SEC", 3.0))
 DOWNLOAD_COOLDOWN_SEC = max(0.0, _env_float("DOWNLOAD_COOLDOWN_SEC", 30.0))
@@ -888,6 +898,13 @@ class UserDataStore:
         u.setdefault("custom_thumb", "")
         u.setdefault("language", "en")
         u.setdefault("referral_count", 0)
+        u.setdefault("watchlist", [])
+        u.setdefault("recent_searches", [])
+        u.setdefault("seen_watchlist", [])
+        u.setdefault("watermark", "")
+        u.setdefault("total_bytes", 0)
+        u.setdefault("last_dl_bps", 0.0)
+        u.setdefault("last_up_bps", 0.0)
         u.setdefault("daily_date", today_utc())
         u.setdefault("daily_count", 0)
         u.setdefault("total_downloads", 0)
@@ -918,6 +935,17 @@ class UserDataStore:
         norm = normalize_url(url)
         return any(item.get("url") == norm for item in self.user(user_id)["favorites"])
 
+    def record_search(self, user_id: int, query: str) -> None:
+        q = query.strip()[:64]
+        if not q:
+            return
+        u = self.user(user_id)
+        hist = u.setdefault("recent_searches", [])
+        hist[:] = [x for x in hist if x.lower() != q.lower()]
+        hist.insert(0, q)
+        del hist[8:]
+        self.save()
+
     def toggle_favorite(self, user_id: int, meta: dict[str, Any]) -> bool:
         norm = normalize_url(meta["url"])
         favs = self.user(user_id)["favorites"]
@@ -939,10 +967,24 @@ class UserDataStore:
         self.save()
         return True
 
-    def record_download(self, user_id: int, title: str, url: str, quality: str, size_bytes: int) -> None:
+    def record_download(
+        self,
+        user_id: int,
+        title: str,
+        url: str,
+        quality: str,
+        size_bytes: int,
+        dl_bps: float = 0.0,
+        up_bps: float = 0.0,
+    ) -> None:
         u = self.user(user_id)
         u["daily_count"] = int(u.get("daily_count", 0)) + 1
         u["total_downloads"] = int(u.get("total_downloads", 0)) + 1
+        u["total_bytes"] = int(u.get("total_bytes", 0)) + int(size_bytes)
+        if dl_bps > 0:
+            u["last_dl_bps"] = round(dl_bps, 1)
+        if up_bps > 0:
+            u["last_up_bps"] = round(up_bps, 1)
         hist = u["history"]
         hist.insert(
             0,
@@ -955,9 +997,13 @@ class UserDataStore:
             },
         )
         del hist[20:]
-        stats = self.data.setdefault("stats", {"total_downloads": 0, "total_bytes": 0})
+        stats = self.data.setdefault("stats", {"total_downloads": 0, "total_bytes": 0, "total_stars": 0})
         stats["total_downloads"] = int(stats.get("total_downloads", 0)) + 1
         stats["total_bytes"] = int(stats.get("total_bytes", 0)) + int(size_bytes)
+        if dl_bps > float(stats.get("peak_dl_bps", 0.0)):
+            stats["peak_dl_bps"] = round(dl_bps, 1)
+        if up_bps > float(stats.get("peak_up_bps", 0.0)):
+            stats["peak_up_bps"] = round(up_bps, 1)
         self.save()
 
 
@@ -1080,34 +1126,87 @@ def format_duration_sec(seconds: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def render_bar(pct: float, width: int = 12) -> str:
+DL_ANIM_BADGES = ("🔵", "🟣", "🟢", "🟡")
+UP_ANIM_BADGES = ("🚀", "⚡", "✨", "💎")
+
+
+def render_bar(pct: float, width: int = 10) -> str:
     clamped = max(0.0, min(100.0, pct))
     filled = int(round((clamped / 100.0) * width))
-    return "▰" * filled + "▱" * (width - filled)
+    if clamped >= 99.5:
+        return "🟩" * width
+    if filled <= 0:
+        return "⬛" * width
+    fill_chars = ["🟦" if i < max(0, filled - 1) else "🟩" for i in range(filled)]
+    return "".join(fill_chars) + "⬛" * (width - filled)
 
 
-def render_pulse_bar(tick: int, width: int = 12) -> str:
+def render_pulse_bar(tick: int, width: int = 10) -> str:
     pos = tick % width
-    chars = ["▱"] * width
-    for offset in range(3):
-        chars[(pos + offset) % width] = "▰"
+    chars = ["⬛"] * width
+    palette = ("🟦", "🟪", "🟩")
+    for offset, block in enumerate(palette):
+        chars[(pos + offset) % width] = block
     return "".join(chars)
 
 
 def read_memory_usage() -> str:
+    # 1. Linux / Android Termux (/proc/meminfo)
     try:
-        mem: dict[str, int] = {}
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    mem[parts[0].strip()] = int(parts[1].strip().split()[0]) * 1024
-        total = mem.get("MemTotal", 0)
-        avail = mem.get("MemAvailable", mem.get("MemFree", 0))
-        if total > 0:
-            return f"{format_bytes(max(0, total - avail))} / {format_bytes(total)}"
+        if Path("/proc/meminfo").exists():
+            mem: dict[str, int] = {}
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split(":", 1)
+                    if len(parts) == 2:
+                        mem[parts[0].strip()] = int(parts[1].strip().split()[0]) * 1024
+            total = mem.get("MemTotal", 0)
+            avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+            if total > 0:
+                return f"{format_bytes(max(0, total - avail))} / {format_bytes(total)}"
     except Exception:  # noqa: BLE001
         pass
+
+    # 2. Windows (GlobalMemoryStatusEx via ctypes)
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                used = max(0, stat.ullTotalPhys - stat.ullAvailPhys)
+                return f"{format_bytes(used)} / {format_bytes(stat.ullTotalPhys)}"
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 3. macOS (sysctl + vm_stat)
+    if sys.platform == "darwin":
+        try:
+            total_b = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=3).strip())
+            vm = subprocess.check_output(["vm_stat"], timeout=3).decode("utf-8", errors="ignore")
+            page_m = re.search(r"page size of (\d+) bytes", vm)
+            page_sz = int(page_m.group(1)) if page_m else 4096
+            free_m = re.search(r"Pages free:\s+(\d+)", vm)
+            inact_m = re.search(r"Pages inactive:\s+(\d+)", vm)
+            avail_b = ((int(free_m.group(1)) if free_m else 0) + (int(inact_m.group(1)) if inact_m else 0)) * page_sz
+            return f"{format_bytes(max(0, total_b - avail_b))} / {format_bytes(total_b)}"
+        except Exception:  # noqa: BLE001
+            pass
+
     return "N/A"
 
 
@@ -1190,6 +1289,9 @@ page_store = BoundedCache("p", max_size=150)
 meta_cache = TTLCache(max_size=500, ttl_sec=META_CACHE_TTL_SEC)
 fsub_cache = TTLCache(max_size=1000, ttl_sec=120)
 profile_sync_cache = TTLCache(max_size=2000, ttl_sec=1800)
+search_cache = TTLCache(max_size=200, ttl_sec=600)
+pending_search_users: dict[int, float] = {}
+QUICK_CATEGORIES = ("4K", "POV", "Amateur", "MILF", "Lesbian", "Compilation", "Creampie", "Big Ass")
 seen_callback_ids: OrderedDict[int, float] = OrderedDict()
 recent_user_callbacks: dict[tuple[int, str], float] = {}
 
@@ -1792,6 +1894,258 @@ def dir_total_bytes(directory: Path) -> int:
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Multi-Connection Range Downloader, Subtitles, MP3, Watermark & Previews
+# ---------------------------------------------------------------------------
+
+
+async def resolve_direct_stream_url(video: Any, quality: str) -> str:
+    """Attempt to extract a direct CDN MP4 URL for parallel Range downloading & quick previews."""
+    for meth_name in ("get_download_urls", "download_urls", "get_streams", "streams"):
+        meth = getattr(video, meth_name, None)
+        if callable(meth):
+            try:
+                res = meth()
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, dict) and res:
+                    if quality != "best":
+                        for k, v in res.items():
+                            if quality in str(k) and isinstance(v, str) and v.startswith("http"):
+                                return v
+                    for v in res.values():
+                        if isinstance(v, str) and v.startswith("http"):
+                            return v
+                elif isinstance(res, (list, tuple)):
+                    for item in res:
+                        if isinstance(item, str) and item.startswith("http"):
+                            return item
+                        if isinstance(item, dict):
+                            u = item.get("url") or item.get("src")
+                            if isinstance(u, str) and u.startswith("http"):
+                                return u
+            except Exception:  # noqa: BLE001
+                pass
+    for attr in ("direct_url", "stream_url", "mp4_url", "src"):
+        val = await resolve_attr(video, attr, default="")
+        if isinstance(val, str) and val.startswith("http"):
+            return val
+    return ""
+
+
+def _range_probe_sync(url: str) -> tuple[int, bool]:
+    """Return (content_length, supports_ranges) via HTTP HEAD / Range=0-0."""
+    headers = dict(HTTP_HEADERS)
+    headers["Range"] = "bytes=0-0"
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            status = getattr(resp, "status", 200)
+            cr = resp.headers.get("Content-Range", "")
+            if status == 206 and "/" in cr:
+                total = int(cr.rsplit("/", 1)[-1].strip())
+                return total, total > 0
+            cl = int(resp.headers.get("Content-Length", "0") or 0)
+            ar = resp.headers.get("Accept-Ranges", "").lower() == "bytes"
+            return cl, ar and cl > 0
+    except Exception:  # noqa: BLE001
+        return 0, False
+
+
+def _download_range_chunk_sync(url: str, start: int, end: int, dest_part: Path) -> int:
+    headers = dict(HTTP_HEADERS)
+    headers["Range"] = f"bytes={start}-{end}"
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                with dest_part.open("wb") as out:
+                    while buf := resp.read(256 * 1024):
+                        out.write(buf)
+            return dest_part.stat().st_size
+        except Exception:  # noqa: BLE001
+            if attempt == 2:
+                raise
+            time.sleep(1.0 * (attempt + 1))
+    return 0
+
+
+async def parallel_download_video(video: Any, quality: str, tmp_path: Path, norm_url: str) -> Path | None:
+    """Download using N parallel HTTP Range workers when supported; returns None to fall back to video.download()."""
+    stream_url = await resolve_direct_stream_url(video, quality)
+    if not stream_url:
+        return None
+    total_size, supports_range = await run_in_io_pool(_range_probe_sync, stream_url)
+    if not supports_range or total_size < 4 * 1024 * 1024:
+        return None
+
+    workers = min(DOWNLOAD_WORKERS, 12)
+    chunk_size = math.ceil(total_size / workers)
+    part_files: list[Path] = []
+    tasks: list[asyncio.Task[int]] = []
+
+    for idx in range(workers):
+        s = idx * chunk_size
+        e = min(total_size - 1, (idx + 1) * chunk_size - 1)
+        if s > e:
+            break
+        pf = tmp_path / f".dl_part_{idx:02d}.bin"
+        part_files.append(pf)
+        tasks.append(asyncio.create_task(run_in_io_pool(_download_range_chunk_sync, stream_url, s, e, pf)))
+
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        for pf in part_files:
+            pf.unlink(missing_ok=True)
+        raise
+
+    out_file = tmp_path / f"{sanitize_filename(title_from_url_slug(norm_url), 60)}.mp4"
+
+    def _merge_parts() -> Path:
+        with out_file.open("wb") as dst:
+            for pf in part_files:
+                with pf.open("rb") as src_f:
+                    shutil.copyfileobj(src_f, dst, length=1024 * 1024)
+                pf.unlink(missing_ok=True)
+        return out_file
+
+    return await run_in_io_pool(_merge_parts)
+
+
+def _vtt_to_srt(vtt_text: str) -> str:
+    lines = [ln for ln in vtt_text.splitlines() if not ln.strip().upper().startswith("WEBVTT")]
+    out: list[str] = []
+    idx = 1
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if "-->" in line:
+            out.append(str(idx))
+            out.append(line.replace(".", ","))
+            idx += 1
+            i += 1
+            while i < len(lines) and lines[i].strip():
+                out.append(re.sub(r"<[^>]+>", "", lines[i]))
+                i += 1
+            out.append("")
+        i += 1
+    return "\n".join(out)
+
+
+def fetch_subtitles_sync(page_url: str, dest_dir: Path) -> Path | None:
+    """Scrape .vtt or .srt subtitle tracks from the video page and save as .srt if available."""
+    raw = _http_get_bytes(page_url, timeout=12)
+    if not raw:
+        return None
+    html_txt = raw.decode("utf-8", errors="ignore")
+    matches = re.findall(
+        r'(?:<track[^>]+src=|["\'])((?:https?:)?//[^"\'\s<>]+\.(?:vtt|srt)(?:\?[^"\'\s<>]*)?|/[^"\'\s<>]+\.(?:vtt|srt)(?:\?[^"\'\s<>]*)?)',
+        html_txt,
+        re.IGNORECASE,
+    )
+    for m in matches:
+        sub_url = m if m.startswith("http") else (f"https:{m}" if m.startswith("//") else f"https://hqporner.com/{m.lstrip('/')}")
+        sub_bytes = _http_get_bytes(sub_url, timeout=12)
+        if not sub_bytes or len(sub_bytes) < 20:
+            continue
+        text = sub_bytes.decode("utf-8", errors="ignore")
+        if ".vtt" in sub_url.lower() or "WEBVTT" in text[:32].upper():
+            text = _vtt_to_srt(text)
+        if len(text.strip()) < 10:
+            continue
+        srt_path = dest_dir / "subtitles.srt"
+        srt_path.write_text(text, encoding="utf-8")
+        return srt_path
+    return None
+
+
+def embed_subtitles_sync(video_path: Path, srt_path: Path) -> tuple[Path, bool]:
+    """Soft-mux SRT subtitles into MP4 using ffmpeg without re-encoding."""
+    if not shutil.which("ffmpeg") or video_path.suffix.lower() != ".mp4":
+        return video_path, False
+    out_mp4 = video_path.with_name(f"sub_{video_path.name}")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path), "-i", str(srt_path),
+        "-c", "copy", "-c:s", "mov_text",
+        "-metadata:s:s:0", "language=eng",
+        str(out_mp4),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 1024:
+        video_path.unlink(missing_ok=True)
+        out_mp4.rename(video_path)
+        return video_path, True
+    out_mp4.unlink(missing_ok=True)
+    return video_path, False
+
+
+def apply_watermark_sync(video_path: Path, text: str) -> Path:
+    """Overlay a subtle corner text watermark via ffmpeg drawtext when configured."""
+    if not text.strip() or not shutil.which("ffmpeg"):
+        return video_path
+    safe_txt = text.strip()[:40].replace(":", "\:").replace("'", "")
+    out_path = video_path.with_name(f"wm_{video_path.name}")
+    vf = f"drawtext=text='{safe_txt}':fontcolor=white@0.65:fontsize=20:x=w-tw-18:y=h-th-18:shadowcolor=black@0.6:shadowx=1:shadowy=1"
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path), "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "copy",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1024:
+        video_path.unlink(missing_ok=True)
+        out_path.rename(video_path)
+    else:
+        out_path.unlink(missing_ok=True)
+    return video_path
+
+
+def extract_audio_mp3_sync(video_path: Path, dest_mp3: Path) -> Path:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required for MP3 audio extraction.")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path), "-vn", "-c:a", "libmp3lame", "-q:a", "2",
+        str(dest_mp3),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+    if res.returncode != 0 or not dest_mp3.exists() or dest_mp3.stat().st_size < 1024:
+        raise RuntimeError("Audio extraction failed.")
+    return dest_mp3
+
+
+def generate_preview_media_sync(stream_url: str, mode: str, dest: Path) -> Path:
+    """Generate a 5s animated GIF or 3x3 thumbnail contact-sheet directly from a stream URL."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required for video previews.")
+    if mode == "gif":
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", "00:00:30", "-t", "5", "-i", stream_url,
+            "-vf", "fps=10,scale=360:-1:flags=lanczos",
+            str(dest),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", "00:00:20", "-i", stream_url,
+            "-vf", "fps=1/25,scale=320:-1,tile=3x3",
+            "-frames:v", "1",
+            str(dest),
+        ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if res.returncode != 0 or not dest.exists() or dest.stat().st_size < 1024:
+        raise RuntimeError("Could not generate preview from stream.")
+    return dest
+
+
 # ---------------------------------------------------------------------------
 # Filename Renaming, FFmpeg Split/Trim, Force-Subscribe & Log Channel Helpers
 # ---------------------------------------------------------------------------
@@ -1980,6 +2334,81 @@ def render_kv_table(col1: str, col2: str, rows: list[tuple[str, Any]], max_val: 
     return "<pre>" + escape("\n".join([header, sep, *body])) + "</pre>"
 
 
+def render_job_status_template(
+    stage_title: str,
+    subtitle: str,
+    rows: list[tuple[str, Any]],
+    bar_line: str = "",
+) -> str:
+    """Render a vibrant animated SaaS status card for queue/download/upload/error stages."""
+    table = render_kv_table("Metric", "Value", rows, max_val=26)
+    bar_block = f"\n\n<blockquote>{escape(bar_line)}</blockquote>" if bar_line else ""
+    return with_dev_footer(f"<b>{escape(stage_title)}</b>\n\n{escape(subtitle)}{bar_block}\n\n{table}")
+
+
+
+
+def render_search_hub(user_id: int) -> tuple[str, list[list[Any]]]:
+    u = store.user(user_id)
+    recent = u.get("recent_searches", [])[:6]
+    table = render_kv_table(
+        "Discovery",
+        "Info",
+        [
+            ("Search", "/search <query> or tap below"),
+            ("Inline", "@bot <query> in any chat"),
+            ("Recent", f"{len(recent)} saved queries"),
+            ("Categories", f"{len(QUICK_CATEGORIES)} quick filters"),
+        ],
+        max_val=26,
+    )
+    text = with_dev_footer(
+        f"<b>🔍 Search &amp; Discovery</b>\n\n{table}\n"
+        "<i>Tap a quick category, recent search, or click Type Query to search directly.</i>"
+    )
+    buttons: list[list[Any]] = [
+        [Button.inline("⌨️ Type Search Query", data=b"srch:ask")],
+    ]
+    if recent:
+        rec_btns = [Button.inline(f"🕒 {q[:18]}", data=f"srch:q:{url_store.put(q)}".encode()) for q in recent]
+        buttons.extend(rec_btns[i : i + 2] for i in range(0, len(rec_btns), 2))
+    cat_btns = [Button.inline(f"🏷 {c}", data=f"cat:{c.lower().replace(' ', '-')}".encode()) for c in QUICK_CATEGORIES]
+    buttons.extend(cat_btns[i : i + 4] for i in range(0, len(cat_btns), 4))
+    nav_row = [Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]
+    if recent:
+        nav_row.insert(0, Button.inline("🧹 Clear Searches", data=b"srch:clear"))
+    buttons.append(nav_row)
+    return text, buttons
+
+
+async def run_search_query(
+    bot: TelegramClient,
+    chat_id: int,
+    user_id: int,
+    query: str,
+    edit_msg: Any = None,
+) -> None:
+    q = query.strip()
+    store.record_search(user_id, q)
+    cache_key = f"search:{q.lower()}"
+    msg = edit_msg or await bot.send_message(chat_id, f"🔍 Searching <code>{escape(q)}</code>…", parse_mode="html")
+    if edit_msg is not None:
+        await safe_edit(msg, f"🔍 Searching <code>{escape(q)}</code>…", parse_mode="html")
+    try:
+        videos = search_cache.get(cache_key)
+        if videos is None:
+            fn = get_client_method("search_videos", "search")
+            if fn is None:
+                raise RuntimeError("Search method unavailable in hqporner_api.")
+            async with _get_sem(api_semaphore, API_CONCURRENCY):
+                videos = await asyncio.wait_for(collect_videos(fn(q), MAX_FETCH_RESULTS), timeout=30)
+            if videos:
+                search_cache.put(cache_key, videos)
+        await send_paginated_list(bot, chat_id, user_id, f"🔍 Search • {q}", videos, edit_msg=msg)
+    except Exception as exc:  # noqa: BLE001
+        await safe_edit(msg, f"❌ Search failed: <code>{escape(str(exc))}</code>", parse_mode="html")
+
+
 def render_home_payload(user_id: int) -> tuple[str, list[list[Any]]]:
     u = store.user(user_id)
     cfg = store.config()
@@ -2022,6 +2451,9 @@ def render_home_payload(user_id: int) -> tuple[str, list[list[Any]]]:
         sub_lbl = "Manage Pro Plan" if store.has_active_subscription(user_id) else "Upgrade to Pro (Stars)"
         buttons.append([Button.inline(sub_lbl, data=b"sub:store")])
     buttons.extend([
+        [
+            Button.inline("🔍 Search & Discover", data=b"menu:search"),
+        ],
         [
             Button.inline("Top Week", data=b"menu:top:week"),
             Button.inline("Top Month", data=b"menu:top:month"),
@@ -2171,9 +2603,15 @@ def download_buttons(meta: dict[str, Any], user_id: int) -> list[list[Any]]:
         [
             Button.inline("480p", data=f"dl:{token}:480".encode()),
             Button.inline("360p", data=f"dl:{token}:360".encode()),
+            Button.inline("🎵 MP3", data=f"dl:{token}:mp3".encode()),
+        ],
+        [
+            Button.inline("🎞 GIF Preview", data=f"pvg:{token}".encode()),
+            Button.inline("🖼 3x3 Grid", data=f"pvgrid:{token}".encode()),
             Button.inline(fav_label, data=f"fav:{token}".encode()),
         ],
         [
+            Button.inline("🔍 Related Videos", data=f"rel:{token}".encode()),
             Button.url("🌐 Open on HQPorner", video_url),
         ],
     ]
@@ -2280,6 +2718,12 @@ async def render_page_payload(page_token: str, page_idx: int, user_id: int) -> t
     if page_idx < total_pages - 1:
         nav_row.append(Button.inline("Next ➡️", data=f"pg:{page_token}:{page_idx + 1}".encode()))
     buttons.append(nav_row)
+    sort_mode = entry.get("sort", "default")
+    buttons.append([
+        Button.inline(f"{'• ' if sort_mode == 'default' else ''}Default", data=f"pgsort:{page_token}:{page_idx}:default".encode()),
+        Button.inline(f"{'• ' if sort_mode == 'views' else ''}👁 Views", data=f"pgsort:{page_token}:{page_idx}:views".encode()),
+        Button.inline(f"{'• ' if sort_mode == 'dur' else ''}⏱ Duration", data=f"pgsort:{page_token}:{page_idx}:dur".encode()),
+    ])
     if heading.startswith("🔥 Top"):
         buttons.append([
             Button.inline("🔥 Week", data=b"menu:top:week"),
@@ -2412,6 +2856,7 @@ def render_stats_payload() -> tuple[str, list[list[Any]]]:
             ("Disk Free", disk_line),
             ("Daily Limit", f"{cfg['daily_download_limit'] or 'Unlimited'} / day"),
             ("Max Upload", f"{int(cfg['max_upload_mb'])} MB ({int(cfg['upload_workers'])}x)"),
+            ("Peak DL / UP", f"{format_bytes(float(stats.get('peak_dl_bps', 0)))}/s • {format_bytes(float(stats.get('peak_up_bps', 0)))}/s"),
         ],
     )
     text = (
@@ -3350,15 +3795,25 @@ async def run_download_job(
 ) -> None:
     u = store.user(user_id)
     job_meta = active_jobs.get(job_id, {})
-    tier_lbl = job_meta.get("priority_label", "👤 Standard")
+    tier_lbl = job_meta.get("priority_label", "Standard")
+    q_label = job_meta.get("label", title_from_url_slug(url))[:44]
     q_pos = scheduler.queued_count()
-    cancel_btn = [[Button.inline("✖ Cancel", data=f"cancel:{job_id}".encode())]]
+    cancel_btn = [[Button.inline("Cancel Task", data=f"cancel:{job_id}".encode())]]
     status = await bot.send_message(
         chat_id,
-        f"🕒 <b>Queued</b>  •  <code>{escape(quality.upper())}</code>  •  <code>{tier_lbl}</code>"
-        + (f"  (pos ~<code>{q_pos}</code>)" if q_pos > 0 else ""),
+        render_job_status_template(
+            "🕒 Task Queued",
+            q_label,
+            [
+                ("Status", f"🟡 Queued (Pos ~{max(1, q_pos)})"),
+                ("Quality", quality.upper()),
+                ("Priority", tier_lbl),
+                ("Upload Mode", "Document" if u["send_as_document"] else "Video"),
+            ],
+        ),
         parse_mode="html",
         buttons=cancel_btn,
+        link_preview=False,
     )
 
     try:
@@ -3376,7 +3831,19 @@ async def run_download_job(
                 try:
                     cached_msg = await bot.get_messages(cached_m["chat_id"], ids=cached_m["msg_id"])
                     if cached_msg and cached_msg.media:
-                        await safe_edit(status, "⚡ <b>Instant Cache Hit!</b> Sending immediately…", parse_mode="html")
+                        await safe_edit(
+                            status,
+                            render_job_status_template(
+                                "⚡ Instant Cache Hit",
+                                cached_m.get("title", "Video")[:44],
+                                [
+                                    ("Status", "🟢 Sending (<1s)"),
+                                    ("Quality", quality.upper()),
+                                    ("Size", format_bytes(int(cached_m.get("size", 0)))),
+                                ],
+                            ),
+                            parse_mode="html",
+                        )
                         await send_file_compat(
                             bot,
                             chat_id,
@@ -3430,30 +3897,46 @@ async def run_download_job(
 
                         spin = SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]
                         bar = render_pulse_bar(tick)
-                        text = (
-                            f"{spin} <b>Downloading</b>  •  <code>{escape(quality.upper())}</code>\n\n"
-                            f"<blockquote>"
-                            f"🎬 <b>{escape(short_title)}</b>\n"
-                            f"<code>{bar}</code>\n"
-                            f"📦 <code>{format_bytes(cur_bytes)}</code>  •  "
-                            f"⚡ <code>{format_bytes(speed)}/s</code>  •  "
-                            f"⏱ <code>{format_duration_sec(elapsed)}</code>"
-                            f"</blockquote>"
+                        badge = DL_ANIM_BADGES[tick % len(DL_ANIM_BADGES)]
+                        text = render_job_status_template(
+                            f"{badge} {spin} Downloading Media",
+                            short_title,
+                            [
+                                ("Status", "Downloading"),
+                                ("Downloaded", format_bytes(cur_bytes)),
+                                ("Speed", f"{format_bytes(speed)}/s"),
+                                ("Elapsed", format_duration_sec(elapsed)),
+                                ("Quality", quality.upper()),
+                            ],
+                            bar_line=f"{bar}  {format_bytes(speed)}/s",
                         )
                         await safe_edit(status, text, parse_mode="html", buttons=cancel_btn)
 
                 await safe_edit(
                     status,
-                    f"⠋ <b>Starting Download</b>  •  <code>{escape(quality.upper())}</code>\n\n"
-                    f"<blockquote>🎬 <b>{escape(short_title)}</b></blockquote>",
+                    render_job_status_template(
+                        "🔵 ⠋ Starting Download",
+                        short_title,
+                        [
+                            ("Status", "Connecting…"),
+                            ("Quality", quality.upper()),
+                            ("Priority", tier_lbl),
+                        ],
+                    ),
                     parse_mode="html",
                     buttons=cancel_btn,
                 )
 
                 poller = asyncio.create_task(poll_download_progress())
                 try:
-                    config = DownloadConfigRAW(quality=quality, path=tmpdir)
-                    await asyncio.wait_for(video.download(config), timeout=DOWNLOAD_TIMEOUT_SEC)
+                    dl_q = "best" if quality == "mp3" else quality
+                    fast_file = await asyncio.wait_for(
+                        parallel_download_video(video, dl_q, tmp_path, norm_url),
+                        timeout=DOWNLOAD_TIMEOUT_SEC,
+                    )
+                    if fast_file is None:
+                        config = DownloadConfigRAW(quality=dl_q, path=tmpdir)
+                        await asyncio.wait_for(video.download(config), timeout=DOWNLOAD_TIMEOUT_SEC)
                 finally:
                     stop_poll.set()
                     poller.cancel()
@@ -3472,10 +3955,60 @@ async def run_download_job(
                 size_mb = file_bytes / (1024 * 1024)
                 dl_avg_speed = file_bytes / dl_elapsed
 
+                # Fetch subtitles if available & attach/embed (for video mode)
+                sub_srt: Path | None = None
+                sub_embedded = False
+                if quality != "mp3":
+                    sub_srt = await run_in_io_pool(fetch_subtitles_sync, norm_url, tmp_path)
+                    if sub_srt is not None:
+                        file_path, sub_embedded = await run_in_io_pool(embed_subtitles_sync, file_path, sub_srt)
+                        file_bytes = file_path.stat().st_size
+                        size_mb = file_bytes / (1024 * 1024)
+
+                wm_text = str(u.get("watermark", "") or "").strip()
+                if wm_text and quality != "mp3":
+                    await safe_edit(
+                        status,
+                        render_job_status_template(
+                            "🎨 Applying Watermark",
+                            short_title,
+                            [("Status", "Rendering overlay"), ("Text", wm_text[:24])],
+                        ),
+                        parse_mode="html",
+                        buttons=cancel_btn,
+                    )
+                    file_path = await run_in_io_pool(apply_watermark_sync, file_path, wm_text)
+                    file_bytes = file_path.stat().st_size
+                    size_mb = file_bytes / (1024 * 1024)
+
+                if quality == "mp3":
+                    await safe_edit(
+                        status,
+                        render_job_status_template(
+                            "🎵 Extracting MP3 Audio",
+                            short_title,
+                            [("Status", "Converting via FFmpeg"), ("Source Size", format_bytes(file_bytes))],
+                        ),
+                        parse_mode="html",
+                        buttons=cancel_btn,
+                    )
+                    mp3_dest = tmp_path / f"{file_path.stem}.mp3"
+                    file_path = await run_in_io_pool(extract_audio_mp3_sync, file_path, mp3_dest)
+                    file_bytes = file_path.stat().st_size
+                    size_mb = file_bytes / (1024 * 1024)
+
                 if clip_range:
                     await safe_edit(
                         status,
-                        f"✂️ <b>Trimming Clip</b> (<code>{escape(clip_range[0])}</code> → <code>{escape(clip_range[1])}</code>)…",
+                        render_job_status_template(
+                            "✂️ Trimming Video Clip",
+                            short_title,
+                            [
+                                ("Status", "🟣 FFmpeg Trim"),
+                                ("Range", f"{clip_range[0]} -> {clip_range[1]}"),
+                                ("Source Size", format_bytes(file_bytes)),
+                            ],
+                        ),
                         parse_mode="html",
                         buttons=cancel_btn,
                     )
@@ -3489,7 +4022,15 @@ async def run_download_job(
                 if size_mb > live_max_mb:
                     await safe_edit(
                         status,
-                        f"✂️ <b>Auto-Splitting Oversized File</b> (<code>{format_bytes(file_bytes)}</code> &gt; <code>{live_max_mb:.0f} MB</code>)…",
+                        render_job_status_template(
+                            "✂️ Auto-Splitting File",
+                            short_title,
+                            [
+                                ("Status", "🟣 Splitting >2GB"),
+                                ("Total Size", format_bytes(file_bytes)),
+                                ("Part Limit", f"{live_max_mb:.0f} MB"),
+                            ],
+                        ),
                         parse_mode="html",
                         buttons=cancel_btn,
                     )
@@ -3497,9 +4038,15 @@ async def run_download_job(
                     if not upload_parts:
                         await safe_edit(
                             status,
-                            f"⚠️ <b>File exceeds limit</b>\n\n"
-                            f"<blockquote>Size: <code>{format_bytes(file_bytes)}</code>  •  Limit: <code>{live_max_mb:.0f} MB</code>\n"
-                            "Install <code>ffmpeg</code> for auto-splitting, or choose a lower quality.</blockquote>",
+                            render_job_status_template(
+                                "⚠️ File Exceeds Limit",
+                                "Install ffmpeg for auto-splitting or pick a lower quality.",
+                                [
+                                    ("File Size", format_bytes(file_bytes)),
+                                    ("Upload Limit", f"{live_max_mb:.0f} MB"),
+                                    ("Quality", quality.upper()),
+                                ],
+                            ),
                             parse_mode="html",
                         )
                         return
@@ -3516,6 +4063,8 @@ async def run_download_job(
                 up_start = time.monotonic()
                 last_edit = 0.0
                 tick = 0
+                p_idx = 1
+                total_parts = len(upload_parts)
 
                 async def upload_progress(current: int, total: int) -> None:
                     nonlocal last_edit, tick
@@ -3531,32 +4080,49 @@ async def run_download_job(
                     spin = SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]
                     bar = render_bar(pct)
 
-                    text = (
-                        f"{spin} <b>Uploading</b>  •  <code>{pct:5.1f}%</code>\n\n"
-                        f"<blockquote>"
-                        f"🎬 <b>{escape(short_title)}</b>\n"
-                        f"<code>{bar}</code>\n"
-                        f"📦 <code>{format_bytes(current)} / {format_bytes(total)}</code>\n"
-                        f"🚀 <code>{format_bytes(speed)}/s</code>  •  "
-                        f"⏳ ETA <code>{format_duration_sec(eta)}</code>"
-                        f"</blockquote>"
+                    part_tag = f" ({p_idx}/{total_parts})" if total_parts > 1 else ""
+                    ubadge = UP_ANIM_BADGES[tick % len(UP_ANIM_BADGES)]
+                    text = render_job_status_template(
+                        f"{ubadge} {spin} Uploading to Telegram{part_tag}",
+                        short_title,
+                        [
+                            ("Progress", f"{pct:5.1f}%"),
+                            ("Transferred", f"{format_bytes(current)} / {format_bytes(total)}"),
+                            ("Speed", f"{format_bytes(speed)}/s"),
+                            ("ETA", format_duration_sec(eta)),
+                            ("Workers", f"{int(store.config()['upload_workers'])}x MTProto"),
+                        ],
+                        bar_line=f"{bar}  {pct:5.1f}%",
                     )
                     await safe_edit(status, text, parse_mode="html", buttons=cancel_btn)
 
                 await safe_edit(
                     status,
-                    f"🚀 <b>Preparing Upload</b>\n\n"
-                    f"<blockquote>"
-                    f"🎬 <b>{escape(short_title)}</b>\n"
-                    f"📦 <code>{format_bytes(file_bytes)}</code>  •  ⬇️ <code>{format_bytes(dl_avg_speed)}/s</code>"
-                    f"</blockquote>",
+                    render_job_status_template(
+                        "📦 Preparing Upload",
+                        short_title,
+                        [
+                            ("File Size", format_bytes(file_bytes)),
+                            ("DL Avg Speed", f"{format_bytes(dl_avg_speed)}/s"),
+                            ("Parts", total_parts),
+                            ("Workers", f"{int(store.config()['upload_workers'])}x MTProto"),
+                        ],
+                    ),
                     parse_mode="html",
                     buttons=cancel_btn,
                 )
 
-                as_doc = bool(u["send_as_document"])
+                as_doc = bool(u["send_as_document"]) and quality != "mp3"
                 attrs = []
-                if not as_doc and (vid_dur or vid_w or vid_h):
+                if quality == "mp3":
+                    attrs.append(
+                        DocumentAttributeAudio(
+                            duration=vid_dur,
+                            title=title[:64],
+                            performer="HQ DL Bot",
+                        )
+                    )
+                elif not as_doc and (vid_dur or vid_w or vid_h):
                     attrs.append(
                         DocumentAttributeVideo(
                             duration=vid_dur,
@@ -3613,9 +4179,15 @@ async def run_download_job(
                         )
                         await safe_edit(
                             status,
-                            f"✨ <b>Finalizing &amp; Sending{f' Part {p_idx}/{total_parts}' if total_parts > 1 else ''}…</b>\n\n"
-                            f"<blockquote>🎬 <b>{escape(short_title)}</b>\n"
-                            f"📦 <code>{format_bytes(renamed_part.stat().st_size)}</code>  •  🎞 <code>{escape(quality.upper())}</code></blockquote>",
+                            render_job_status_template(
+                                f"✨ Finalizing & Sending{f' ({p_idx}/{total_parts})' if total_parts > 1 else ''}",
+                                short_title,
+                                [
+                                    ("File Size", format_bytes(renamed_part.stat().st_size)),
+                                    ("Quality", quality.upper()),
+                                    ("Filename", renamed_part.name),
+                                ],
+                            ),
                             parse_mode="html",
                         )
                         last_sent_msg = await send_file_compat(
@@ -3666,20 +4238,51 @@ async def run_download_job(
                             logger.debug("Log channel mirror skipped: %s", log_exc)
                     store.put_cached_media(cache_key, cache_chat_id, cache_msg_id, file_bytes, title)
 
-                store.record_download(user_id, title, url, quality, file_bytes)
+                if sub_srt is not None and not sub_embedded and sub_srt.exists() and quality != "mp3":
+                    try:
+                        await bot.send_file(chat_id, str(sub_srt), caption="💬 <b>Subtitles (.srt)</b>", parse_mode="html")
+                    except Exception:  # noqa: BLE001
+                        pass
+                up_elapsed_total = max(0.1, time.monotonic() - up_start)
+                up_avg_bps = file_bytes / up_elapsed_total
+                store.record_download(user_id, title, url, quality, file_bytes, dl_bps=dl_avg_speed, up_bps=up_avg_bps)
                 scheduler.transition(job_id, JobState.COMPLETED)
                 await status.delete()
 
     except asyncio.TimeoutError:
         scheduler.transition(job_id, JobState.TIMED_OUT)
-        await safe_edit(status, "⌛ <b>Timed out.</b> The upstream server or upload took too long.", parse_mode="html")
+        await safe_edit(
+            status,
+            render_job_status_template(
+                "⌛ Task Timed Out",
+                "The upstream server or upload exceeded the timeout window.",
+                [("Status", "Timed Out"), ("Quality", quality.upper())],
+            ),
+            parse_mode="html",
+        )
     except asyncio.CancelledError:
         scheduler.transition(job_id, JobState.CANCELLED)
-        await safe_edit(status, "🛑 <b>Cancelled.</b>", parse_mode="html")
+        await safe_edit(
+            status,
+            render_job_status_template(
+                "🛑 Task Cancelled",
+                "Download/upload task was stopped.",
+                [("Status", "Cancelled"), ("Quality", quality.upper())],
+            ),
+            parse_mode="html",
+        )
     except Exception as exc:  # noqa: BLE001
         scheduler.transition(job_id, JobState.FAILED)
         logger.exception("Download job failed for %s", url)
-        await safe_edit(status, f"❌ <b>Failed:</b> <code>{escape(str(exc))}</code>", parse_mode="html")
+        await safe_edit(
+            status,
+            render_job_status_template(
+                "❌ Task Failed",
+                str(exc)[:140],
+                [("Status", "Failed"), ("Quality", quality.upper())],
+            ),
+            parse_mode="html",
+        )
     finally:
         if done_event is not None:
             done_event.set()
@@ -3708,6 +4311,11 @@ async def main() -> None:
     await bot.start(bot_token=BOT_TOKEN)
     me = await bot.get_me()
     bot_username = me.username or ""
+    logger.info(
+        "Host: %s %s | Python %s | ffmpeg=%s | db=%s",
+        platform.system(), platform.machine(), sys.version.split()[0],
+        "yes" if shutil.which("ffmpeg") else "no", store.backend.name,
+    )
     logger.info(
         "Bot started as @%s (Multi-User Pro Edition | admins=%s | cd=%ss | daily=%s)",
         bot_username,
@@ -3769,14 +4377,10 @@ async def main() -> None:
             return
         query = (event.pattern_match.group(1) or "").strip()
         if not query:
-            await event.respond("Usage: <code>/search &lt;query&gt;</code>", parse_mode="html")
+            text, buttons = render_search_hub(event.sender_id)
+            await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
             return
-        msg = await event.respond(f"🔍 Searching <code>{escape(query)}</code>…", parse_mode="html")
-        try:
-            videos = await collect_videos(api_client.search_videos(query), MAX_FETCH_RESULTS)
-            await send_paginated_list(bot, event.chat_id, event.sender_id, f"🔍 Search • {query}", videos, edit_msg=msg)
-        except Exception as exc:  # noqa: BLE001
-            await safe_edit(msg, f"❌ Search failed: <code>{escape(str(exc))}</code>", parse_mode="html")
+        await run_search_query(bot, event.chat_id, event.sender_id, query)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/top(?:@\w+)?(?:\s+(.+))?$"))
     async def on_top(event: Any) -> None:
@@ -4333,6 +4937,96 @@ async def main() -> None:
 
     # ---- Renaming, Custom Thumb, Clip, Referrals, Promo & Inline Search ----
 
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/audio(?:@\w+)?(?:\s+(.+))?$"))
+    async def on_audio(event: Any) -> None:
+        if not await check_access_and_rate(event) or not await check_force_sub(bot, event):
+            return
+        raw = (event.pattern_match.group(1) or "").strip()
+        matches = HQPORNER_URL_RE.findall(raw)
+        if not matches:
+            await event.respond("Usage: <code>/audio https://hqporner.com/...</code>", parse_mode="html")
+            return
+        err = spawn_download(bot, event.chat_id, event.sender_id, normalize_url(matches[0]), "mp3", "MP3 Audio")
+        if err:
+            await event.respond(err, parse_mode="html")
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/setwatermark(?:@\w+)?(?:\s+(.+))?$"))
+    async def on_setwatermark(event: Any) -> None:
+        if not await check_access_and_rate(event):
+            return
+        val = (event.pattern_match.group(1) or "").strip()
+        if not val:
+            await event.respond("Usage: <code>/setwatermark @MyChannel</code> or <code>/setwatermark clear</code>", parse_mode="html")
+            return
+        u = store.user(event.sender_id)
+        u["watermark"] = "" if val.lower() in {"clear", "off", "none"} else val[:40]
+        store.save()
+        await event.respond(f"🎨 Watermark set to: <code>{escape(u['watermark'] or 'OFF')}</code>", parse_mode="html")
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/follow(?:@\w+)?(?:\s+(.+))?$"))
+    async def on_follow(event: Any) -> None:
+        if not await check_access_and_rate(event):
+            return
+        if store.user_tier(event.sender_id) not in {UserTier.ADMIN, UserTier.VIP, UserTier.PRO}:
+            await event.respond("💎 Watchlist alerts are a Pro feature! Upgrade via /premium.", parse_mode="html")
+            return
+        name = (event.pattern_match.group(1) or "").strip().lower()
+        if not name:
+            await event.respond("Usage: <code>/follow &lt;actress_name&gt;</code>", parse_mode="html")
+            return
+        u = store.user(event.sender_id)
+        wl = u.setdefault("watchlist", [])
+        if name in wl:
+            await event.respond(f"ℹ️ Already following <code>{escape(name)}</code>.", parse_mode="html")
+            return
+        if len(wl) >= 10:
+            await event.respond("⚠️ Watchlist limit reached (10). Remove one with <code>/unfollow</code>.", parse_mode="html")
+            return
+        wl.append(name)
+        store.save()
+        await event.respond(f"🔔 Following <b>{escape(name)}</b>! You'll get a DM when new videos appear.", parse_mode="html")
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/unfollow(?:@\w+)?(?:\s+(.+))?$"))
+    async def on_unfollow(event: Any) -> None:
+        if not await check_access_and_rate(event):
+            return
+        name = (event.pattern_match.group(1) or "").strip().lower()
+        u = store.user(event.sender_id)
+        wl = u.setdefault("watchlist", [])
+        if name in wl:
+            wl.remove(name)
+            store.save()
+            await event.respond(f"🔕 Unfollowed <b>{escape(name)}</b>.", parse_mode="html")
+        else:
+            await event.respond("Usage: <code>/unfollow &lt;actress_name&gt;</code>", parse_mode="html")
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/watchlist(?:@\w+)?$"))
+    async def on_watchlist(event: Any) -> None:
+        if not await check_access_and_rate(event):
+            return
+        wl = store.user(event.sender_id).get("watchlist", [])
+        body = "\n".join(f"• <code>{escape(w)}</code>" for w in wl) if wl else "No followed actresses yet."
+        await event.respond(
+            with_dev_footer(f"<b>🔔 Actress Watchlist</b>\n\n<blockquote>{body}</blockquote>\n<i>Use</i> <code>/follow &lt;name&gt;</code> <i>or</i> <code>/unfollow &lt;name&gt;</code>."),
+            parse_mode="html",
+            link_preview=False,
+        )
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r"^/leaderboard(?:@\w+)?$"))
+    async def on_leaderboard(event: Any) -> None:
+        if not await check_access_and_rate(event):
+            return
+        users = store.data.get("users", {})
+        ranked = sorted(users.items(), key=lambda kv: int(kv[1].get("total_downloads", 0)), reverse=True)[:10]
+        rows = []
+        for idx, (uid_s, u) in enumerate(ranked, start=1):
+            dname = _user_display_name(u, uid_s)
+            rows.append((f"#{idx} {dname[:15]}", f"{u.get('total_downloads', 0)} dl • {format_bytes(int(u.get('total_bytes', 0)))}"))
+        if not rows:
+            rows = [("No data", "0 downloads")]
+        table = render_kv_table("User", "Volume", rows, max_val=24)
+        await event.respond(with_dev_footer(f"<b>🏆 Top Downloaders</b>\n\n{table}"), parse_mode="html", link_preview=False)
+
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/refer(?:@\w+)?$"))
     async def on_refer(event: Any) -> None:
         if not await check_access_and_rate(event):
@@ -4512,8 +5206,16 @@ async def main() -> None:
             await event.answer([], cache_time=5)
             return
         try:
-            async with _get_sem(api_semaphore, API_CONCURRENCY):
-                videos = await asyncio.wait_for(collect_videos(api_client.search(query), 8), timeout=15)
+            videos = search_cache.get(f"search:{query.lower()}")
+            if videos is None:
+                fn = get_client_method("search_videos", "search")
+                if fn is None:
+                    await event.answer([], cache_time=5)
+                    return
+                async with _get_sem(api_semaphore, API_CONCURRENCY):
+                    videos = await asyncio.wait_for(collect_videos(fn(query), 8), timeout=15)
+                if videos:
+                    search_cache.put(f"search:{query.lower()}", videos)
             results = []
             for v in videos[:8]:
                 meta = await extract_meta(v, hydrate=False, need_thumb=False)
@@ -4656,6 +5358,13 @@ async def main() -> None:
         if text.startswith("/"):
             return
         matches = HQPORNER_URL_RE.findall(text)
+        if not matches and event.sender_id in pending_search_users:
+            ts = pending_search_users.pop(event.sender_id, 0.0)
+            if time.monotonic() - ts <= 120.0 and text.strip():
+                if not await check_access_and_rate(event) or not await check_force_sub(bot, event):
+                    return
+                await run_search_query(bot, event.chat_id, event.sender_id, text.strip())
+                return
         if not matches:
             return
         if not await check_access_and_rate(event) or not await check_force_sub(bot, event):
@@ -5051,6 +5760,10 @@ async def main() -> None:
                 await safe_answer(event, "Updated!")
                 text, buttons = render_queue_payload(event.sender_id)
                 await safe_edit(event, text, parse_mode="html", buttons=buttons)
+            elif len(parts) == 2 and parts[1] == "search":
+                await safe_answer(event)
+                text, buttons = render_search_hub(event.sender_id)
+                await safe_edit(event, text, parse_mode="html", buttons=buttons)
             elif len(parts) == 2 and parts[1] == "profile":
                 await safe_answer(event)
                 text, buttons = render_profile_payload(event.sender_id)
@@ -5094,6 +5807,91 @@ async def main() -> None:
                     if not err:
                         queued += 1
             await safe_answer(event, f"📥 Queued {queued} video(s)!", alert=True)
+            return
+
+        if action == "srch":
+            if len(parts) == 2 and parts[1] == "ask":
+                pending_search_users[event.sender_id] = time.monotonic()
+                await safe_answer(event, "Send your search query now!")
+                await bot.send_message(
+                    event.chat_id,
+                    "🔍 <b>Send your search keyword now</b> (e.g. <code>solo 4k</code>):",
+                    parse_mode="html",
+                )
+                return
+            if len(parts) == 2 and parts[1] == "clear":
+                store.user(event.sender_id)["recent_searches"] = []
+                store.save()
+                await safe_answer(event, "Search history cleared!")
+                text, buttons = render_search_hub(event.sender_id)
+                await safe_edit(event, text, parse_mode="html", buttons=buttons)
+                return
+            if len(parts) == 3 and parts[1] == "q":
+                q = url_store.get(parts[2])
+                if not isinstance(q, str) or not q:
+                    await safe_answer(event, "Expired.", alert=True)
+                    return
+                await safe_answer(event, f"Searching {q}…")
+                await run_search_query(bot, event.chat_id, event.sender_id, q, edit_msg=event)
+                return
+            return
+
+        if action == "cat" and len(parts) == 2:
+            await safe_answer(event, f"Loading {parts[1]}…")
+            await fetch_category(bot, event.chat_id, event.sender_id, parts[1], edit_msg=event)
+            return
+
+        if action == "rel" and len(parts) == 2:
+            meta = url_store.get(parts[1])
+            if not isinstance(meta, dict):
+                await safe_answer(event, "Expired.", alert=True)
+                return
+            kw = ""
+            if meta.get("actresses"):
+                kw = str(meta["actresses"]).split(",")[0].strip()
+            elif meta.get("tags"):
+                kw = str(meta["tags"]).split(",")[0].strip()
+            else:
+                kw = " ".join(str(meta.get("title", "")).split()[:3])
+            if not kw:
+                await safe_answer(event, "No related keywords found.", alert=True)
+                return
+            await safe_answer(event, f"Finding related: {kw}")
+            await run_search_query(bot, event.chat_id, event.sender_id, kw)
+            return
+
+        if action == "pgsort" and len(parts) == 4:
+            entry = page_store.get(parts[1])
+            if not entry:
+                await safe_answer(event, "Page expired.", alert=True)
+                return
+            mode = parts[3]
+            entry["sort"] = mode
+            def _parse_num(s: Any) -> float:
+                m = re.findall(r"[\d.]+", str(s or "0").replace(",", ""))
+                return float(m[0]) if m else 0.0
+            def _parse_dur(s: Any) -> int:
+                pts = [int(x) for x in re.findall(r"\d+", str(s or "0"))]
+                if len(pts) == 3:
+                    return pts[0] * 3600 + pts[1] * 60 + pts[2]
+                if len(pts) == 2:
+                    return pts[0] * 60 + pts[1]
+                return pts[0] if pts else 0
+            if mode == "views":
+                entry["items"] = sorted(
+                    entry["items"],
+                    key=lambda x: _parse_num(x.get("views") if isinstance(x, dict) else getattr(x, "views", 0)),
+                    reverse=True,
+                )
+            elif mode == "dur":
+                entry["items"] = sorted(
+                    entry["items"],
+                    key=lambda x: _parse_dur(x.get("duration") if isinstance(x, dict) else getattr(x, "length", 0)),
+                    reverse=True,
+                )
+            await safe_answer(event, f"Sorted by {mode}!")
+            text, buttons = await render_page_payload(parts[1], 0, event.sender_id)
+            await safe_edit(event, text, parse_mode="html", buttons=buttons or None, link_preview=False)
             return
 
         if action == "pg" and len(parts) == 3 and parts[2].isdigit():
@@ -5163,6 +5961,38 @@ async def main() -> None:
                 pass
             return
 
+        if action in {"pvg", "pvgrid"} and len(parts) == 2:
+            if not await check_force_sub(bot, event, is_callback=True):
+                return
+            item = url_store.get(parts[1])
+            url = item["url"] if isinstance(item, dict) else item
+            if not url:
+                await safe_answer(event, "Button expired.", alert=True)
+                return
+            mode = "gif" if action == "pvg" else "grid"
+            await safe_answer(event, f"Generating {'GIF' if mode == 'gif' else '3x3 Grid'} preview…")
+            status_m = await bot.send_message(event.chat_id, f"🎞 <b>Generating {'5s GIF' if mode == 'gif' else '3x3 Contact Sheet'} preview…</b>", parse_mode="html")
+            try:
+                async with _get_sem(api_semaphore, API_CONCURRENCY):
+                    video = await asyncio.wait_for(api_client.get_video(normalize_url(url)), timeout=30)
+                stream_url = await resolve_direct_stream_url(video, "best")
+                if not stream_url:
+                    raise RuntimeError("Direct stream URL unavailable for instant preview.")
+                with tempfile.TemporaryDirectory(prefix="hqprev_") as td:
+                    ext = "gif" if mode == "gif" else "jpg"
+                    out_p = Path(td) / f"preview.{ext}"
+                    await run_in_io_pool(generate_preview_media_sync, stream_url, mode, out_p)
+                    await bot.send_file(
+                        event.chat_id,
+                        str(out_p),
+                        caption=with_dev_footer(f"🎞 <b>{'5s GIF' if mode == 'gif' else '3x3 Grid'} Preview</b>"),
+                        parse_mode="html",
+                    )
+                await status_m.delete()
+            except Exception as exc:  # noqa: BLE001
+                await safe_edit(status_m, f"❌ Preview failed: <code>{escape(str(exc))}</code>", parse_mode="html")
+            return
+
         if action == "info" and len(parts) == 2:
             await safe_answer(event, "Loading preview…")
             item = url_store.get(parts[1])
@@ -5205,12 +6035,45 @@ async def main() -> None:
             await safe_answer(event, f"Queued ({quality.upper()})!")
 
     async def background_housekeeper() -> None:
+        hk_tick = 0
         while True:
             try:
                 await asyncio.sleep(60)
                 store.flush_if_dirty()
                 pruned = meta_cache.prune()
                 fsub_cache.prune()
+                hk_tick += 1
+                if hk_tick % 30 == 0:
+                    # Check actress watchlist for Pro/VIP/Admin users
+                    fn_act = get_client_method("get_videos_by_actress", "get_actress_videos")
+                    if fn_act is not None:
+                        for uid_s, u in list(store.data.get("users", {}).items()):
+                            if not uid_s.isdigit():
+                                continue
+                            uid = int(uid_s)
+                            wl = u.get("watchlist") or []
+                            if not wl or store.user_tier(uid) not in {UserTier.ADMIN, UserTier.VIP, UserTier.PRO}:
+                                continue
+                            seen = set(u.setdefault("seen_watchlist", []))
+                            for act in wl[:5]:
+                                try:
+                                    vids = await collect_videos(fn_act(act), 3)
+                                    for v in vids:
+                                        m = await extract_meta(v, hydrate=False, need_thumb=False)
+                                        vurl = m.get("url")
+                                        if vurl and vurl not in seen:
+                                            seen.add(vurl)
+                                            u["seen_watchlist"] = list(seen)[-100:]
+                                            store.save()
+                                            await bot.send_message(
+                                                uid,
+                                                with_dev_footer(f"🔔 <b>New Video for {escape(act.title())}</b>\n\n🎬 {escape(m['title'])}\n{vurl}"),
+                                                parse_mode="html",
+                                                link_preview=False,
+                                            )
+                                            break
+                                except Exception:  # noqa: BLE001
+                                    pass
                 # Auto-expiry Pro reminders (48h & 12h)
                 now_ts = time.time()
                 for uid, sub in store.active_subscribers():
@@ -5282,6 +6145,29 @@ async def main() -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not start healthcheck server on :%d: %s", HEALTH_PORT, exc)
 
+    try:
+        bot_cmds = [
+            tl_types.BotCommand(command="start", description="Open dashboard"),
+            tl_types.BotCommand(command="search", description="Search videos"),
+            tl_types.BotCommand(command="video", description="Preview & download a URL"),
+            tl_types.BotCommand(command="audio", description="Extract MP3 audio from URL"),
+            tl_types.BotCommand(command="top", description="Browse top videos"),
+            tl_types.BotCommand(command="random", description="Get a random video"),
+            tl_types.BotCommand(command="settings", description="Customize bot settings"),
+            tl_types.BotCommand(command="premium", description="Pro plans (Telegram Stars)"),
+            tl_types.BotCommand(command="watchlist", description="Manage actress alerts"),
+            tl_types.BotCommand(command="leaderboard", description="Top downloaders"),
+            tl_types.BotCommand(command="stats", description="Server & engine status"),
+        ]
+        await bot(tl_functions.bots.SetBotCommandsRequest(
+            scope=tl_types.BotCommandScopeDefault(),
+            lang_code="",
+            commands=bot_cmds,
+        ))
+        logger.info("Synced %d slash commands to Telegram menu", len(bot_cmds))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("SetBotCommandsRequest skipped: %s", exc)
+
     init_runtime_primitives()
     scheduler.start()
     housekeeper_task = asyncio.create_task(background_housekeeper(), name="housekeeper")
@@ -5303,4 +6189,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Bot stopped by user.")
