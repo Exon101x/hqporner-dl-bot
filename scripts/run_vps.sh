@@ -17,8 +17,9 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   exit 1
 fi
 
+export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip ffmpeg
+apt-get install -y python3 python3-venv python3-pip ffmpeg libjpeg-dev zlib1g-dev
 
 sudo -u "${BOT_USER}" python3 -m venv "${REPO_DIR}/.venv"
 sudo -u "${BOT_USER}" "${REPO_DIR}/.venv/bin/pip" install --upgrade pip
@@ -39,6 +40,8 @@ EnvironmentFile=${ENV_FILE}
 ExecStart=${REPO_DIR}/.venv/bin/python -u ${REPO_DIR}/bot.py
 Restart=on-failure
 RestartSec=5
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

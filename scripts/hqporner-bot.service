@@ -1,0 +1,17 @@
+[Unit]
+Description=HQPorner Telegram Bot (MTProto Pro Edition)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hqporner-dl-bot
+EnvironmentFile=/opt/hqporner-dl-bot/.env
+ExecStart=/opt/hqporner-dl-bot/.venv/bin/python /opt/hqporner-dl-bot/bot.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
