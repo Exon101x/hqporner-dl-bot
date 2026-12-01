@@ -1901,9 +1901,58 @@ def dir_total_bytes(directory: Path) -> int:
 # ---------------------------------------------------------------------------
 
 
-async def resolve_direct_stream_url(video: Any, quality: str) -> str:
-    """Attempt to extract a direct CDN MP4 URL for parallel Range downloading & quick previews."""
-    for meth_name in ("get_download_urls", "download_urls", "get_streams", "streams"):
+def _scrape_direct_mp4_from_page_sync(page_url: str, quality: str = "best") -> str:
+    """Fallback scraper: follow embedded player iframe (e.g. mydaddy.cc) to locate direct .mp4 URLs."""
+    raw = _http_get_bytes(page_url, timeout=12)
+    if not raw:
+        return ""
+    html_txt = raw.decode("utf-8", errors="ignore")
+
+    def _pick_mp4(candidates: list[str]) -> str:
+        if not candidates:
+            return ""
+        clean = [
+            (f"https:{c}" if c.startswith("//") else c).replace("\\/", "/")
+            for c in candidates
+        ]
+        if quality != "best":
+            for c in clean:
+                if quality in c:
+                    return c
+        for q_pref in ("1080", "720", "480", "360"):
+            for c in clean:
+                if q_pref in c:
+                    return c
+        return clean[0]
+
+    direct = re.findall(r"""(?:https?:)?//[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?""", html_txt, re.IGNORECASE)
+    if direct:
+        return _pick_mp4(direct)
+
+    # Check embedded player iframes (e.g. //mydaddy.cc/video/...)
+    iframes = re.findall(r"""<iframe[^>]+src=["']((?:https?:)?//[^"']+)["']""", html_txt, re.IGNORECASE)
+    for ifr in iframes[:3]:
+        ifr_url = f"https:{ifr}" if ifr.startswith("//") else ifr
+        ifr_raw = _http_get_bytes(ifr_url, timeout=12)
+        if not ifr_raw:
+            continue
+        ifr_txt = ifr_raw.decode("utf-8", errors="ignore")
+        mp4s = re.findall(r"""(?:https?:)?//[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?""", ifr_txt, re.IGNORECASE)
+        if mp4s:
+            return _pick_mp4(mp4s)
+    return ""
+
+
+async def resolve_direct_stream_url(video: Any, quality: str, page_url: str = "") -> str:
+    """Extract direct CDN MP4 URL from hqporner_api Video object or embedded player HTML."""
+    for meth_name in (
+        "get_video_urls",
+        "video_urls",
+        "get_download_urls",
+        "download_urls",
+        "get_streams",
+        "streams",
+    ):
         meth = getattr(video, meth_name, None)
         if callable(meth):
             try:
@@ -1914,6 +1963,10 @@ async def resolve_direct_stream_url(video: Any, quality: str) -> str:
                     if quality != "best":
                         for k, v in res.items():
                             if quality in str(k) and isinstance(v, str) and v.startswith("http"):
+                                return v
+                    for q_pref in ("1080", "720", "480", "360"):
+                        for k, v in res.items():
+                            if (q_pref in str(k) or q_pref in str(v)) and isinstance(v, str) and v.startswith("http"):
                                 return v
                     for v in res.values():
                         if isinstance(v, str) and v.startswith("http"):
@@ -1928,10 +1981,14 @@ async def resolve_direct_stream_url(video: Any, quality: str) -> str:
                                 return u
             except Exception:  # noqa: BLE001
                 pass
-    for attr in ("direct_url", "stream_url", "mp4_url", "src"):
+
+    for attr in ("direct_url", "stream_url", "mp4_url", "download_url", "src", "url_1080", "url_720", "url_480", "url_360"):
         val = await resolve_attr(video, attr, default="")
         if isinstance(val, str) and val.startswith("http"):
             return val
+
+    if page_url:
+        return await run_in_io_pool(_scrape_direct_mp4_from_page_sync, page_url, quality)
     return ""
 
 
@@ -1972,12 +2029,20 @@ def _download_range_chunk_sync(url: str, start: int, end: int, dest_part: Path) 
     return 0
 
 
-async def parallel_download_video(video: Any, quality: str, tmp_path: Path, norm_url: str) -> Path | None:
+async def parallel_download_video(
+    video: Any,
+    quality: str,
+    tmp_path: Path,
+    norm_url: str,
+    size_holder: dict[str, int] | None = None,
+) -> Path | None:
     """Download using N parallel HTTP Range workers when supported; returns None to fall back to video.download()."""
-    stream_url = await resolve_direct_stream_url(video, quality)
+    stream_url = await resolve_direct_stream_url(video, quality, page_url=norm_url)
     if not stream_url:
         return None
     total_size, supports_range = await run_in_io_pool(_range_probe_sync, stream_url)
+    if size_holder is not None and total_size > 0:
+        size_holder["total"] = total_size
     if not supports_range or total_size < 4 * 1024 * 1024:
         return None
 
@@ -2662,7 +2727,7 @@ async def send_details(bot: TelegramClient, chat_id: int, user_id: int, video: A
 async def render_page_payload(page_token: str, page_idx: int, user_id: int) -> tuple[str, list[list[Any]]]:
     entry = page_store.get(page_token)
     if not entry:
-        return "⚠️ This list expired. Run the command again.", [[Button.inline("🏠 Home", data=b"menu:home")]]
+        return with_dev_footer("⚠️ This list expired. Run the command again."), [[Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]]
 
     u = store.user(user_id)
     page_size = int(u.get("page_size", DEFAULT_PAGE_SIZE))
@@ -2874,8 +2939,8 @@ def render_history_payload(user_id: int) -> tuple[str, list[list[Any]]]:
     hist = store.user(user_id)["history"]
     if not hist:
         return (
-            "🕒 <b>Recent Downloads</b>\n\n<blockquote>No downloads recorded yet.</blockquote>",
-            [[Button.inline("⬅️ Back to Home", data=b"menu:home")]],
+            with_dev_footer("🕒 <b>Recent Downloads</b>\n\n<blockquote>No downloads recorded yet.</blockquote>"),
+            [[Button.inline(t_str(user_id, "back_home"), data=b"menu:home")]],
         )
 
     lines: list[str] = []
@@ -3474,14 +3539,14 @@ def render_admin_sub_prices() -> tuple[str, list[list[Any]]]:
             Button.inline("⬅️ Subscriptions", data=b"adm:subs"),
         ],
     ]
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_sub_txns() -> tuple[str, list[list[Any]]]:
     payments = store.data.get("payments", [])[:8]
     if not payments:
         return (
-            "🧾 <b>Recent Stars Payments</b>\n\n<blockquote>No Telegram Stars payments recorded yet.</blockquote>",
+            with_dev_footer("🧾 <b>Recent Stars Payments</b>\n\n<blockquote>No Telegram Stars payments recorded yet.</blockquote>"),
             [[Button.inline("⬅️ Subscriptions", data=b"adm:subs")]],
         )
 
@@ -3502,21 +3567,21 @@ def render_admin_sub_txns() -> tuple[str, list[list[Any]]]:
     text = "🧾 <b>Recent Stars Payments</b>\n\n<blockquote>" + "\n\n".join(lines) + "</blockquote>"
     buttons: list[list[Any]] = [refund_btns[i : i + 3] for i in range(0, len(refund_btns), 3)]
     buttons.append([Button.inline("🔄 Refresh", data=b"adm:subs:txns"), Button.inline("⬅️ Subscriptions", data=b"adm:subs")])
-    return text, buttons
+    return with_dev_footer(text), buttons
 
 
 def render_admin_sub_list() -> tuple[str, list[list[Any]]]:
     subs = store.active_subscribers()[:15]
     if not subs:
         return (
-            "💎 <b>Active Subscribers</b>\n\n<blockquote>No active Pro subscribers right now.</blockquote>",
+            with_dev_footer("💎 <b>Active Subscribers</b>\n\n<blockquote>No active Pro subscribers right now.</blockquote>"),
             [[Button.inline("⬅️ Subscriptions", data=b"adm:subs")]],
         )
     lines = []
     for idx, (uid, _sub) in enumerate(subs, start=1):
         lines.append(f"<b>{idx}.</b> <code>{uid}</code> — <code>{escape(store.subscription_label(uid))}</code>")
     text = f"💎 <b>Active Subscribers ({len(subs)})</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>"
-    return text, [[Button.inline("🔄 Refresh", data=b"adm:subs:list"), Button.inline("⬅️ Subscriptions", data=b"adm:subs")]]
+    return with_dev_footer(text), [[Button.inline("🔄 Refresh", data=b"adm:subs:list"), Button.inline("⬅️ Subscriptions", data=b"adm:subs")]]
 
 
 # ---------------------------------------------------------------------------
@@ -3876,39 +3941,65 @@ async def run_download_job(
                 tmp_path = Path(tmpdir)
                 dl_start = time.monotonic()
                 stop_poll = asyncio.Event()
+                dl_meta_state: dict[str, int] = {"total": 0, "done": 0}
+
+                def _dl_cb(*cb_args: Any, **cb_kwargs: Any) -> None:
+                    # Support (pos, total) or (bytes,) callback signatures from hqporner_api
+                    if len(cb_args) >= 2 and isinstance(cb_args[0], (int, float)) and isinstance(cb_args[1], (int, float)):
+                        dl_meta_state["done"] = int(cb_args[0])
+                        if int(cb_args[1]) > 0:
+                            dl_meta_state["total"] = int(cb_args[1])
+                    elif len(cb_args) == 1 and isinstance(cb_args[0], (int, float)):
+                        dl_meta_state["done"] = int(cb_args[0])
 
                 async def poll_download_progress() -> None:
                     tick = 0
                     prev_bytes = 0
                     prev_time = dl_start
                     while not stop_poll.is_set():
-                        await asyncio.sleep(2.5)
+                        await asyncio.sleep(0.8 if tick == 0 else 2.0)
                         if stop_poll.is_set():
                             break
                         tick += 1
-                        cur_bytes = dir_total_bytes(tmp_path)
+                        disk_bytes = dir_total_bytes(tmp_path)
+                        cur_bytes = max(disk_bytes, dl_meta_state["done"])
+                        total_dl = dl_meta_state["total"]
                         now = time.monotonic()
-                        elapsed = now - dl_start
+                        elapsed = max(0.1, now - dl_start)
                         dt = max(0.1, now - prev_time)
                         inst_speed = max(0.0, (cur_bytes - prev_bytes) / dt)
-                        avg_speed = cur_bytes / max(0.1, elapsed)
+                        avg_speed = cur_bytes / elapsed
                         speed = inst_speed if inst_speed > 0 else avg_speed
                         prev_bytes, prev_time = cur_bytes, now
 
                         spin = SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]
-                        bar = render_pulse_bar(tick)
                         badge = DL_ANIM_BADGES[tick % len(DL_ANIM_BADGES)]
+                        if total_dl > 0 and cur_bytes <= total_dl:
+                            pct = min(100.0, cur_bytes / total_dl * 100.0)
+                            eta_s = ((total_dl - cur_bytes) / speed) if speed > 0 else 0.0
+                            bar = render_bar(pct)
+                            dl_str = f"{format_bytes(cur_bytes)} / {format_bytes(total_dl)}"
+                            eta_str = format_duration_sec(eta_s)
+                            bar_lbl = f"{bar}  {pct:4.1f}% • {format_bytes(speed)}/s"
+                            title_hdr = f"{badge} {spin} Downloading • {pct:4.1f}%"
+                        else:
+                            bar = render_pulse_bar(tick)
+                            dl_str = format_bytes(cur_bytes)
+                            eta_str = "Calculating…"
+                            bar_lbl = f"{bar}  {format_bytes(speed)}/s"
+                            title_hdr = f"{badge} {spin} Downloading Media"
+
                         text = render_job_status_template(
-                            f"{badge} {spin} Downloading Media",
+                            title_hdr,
                             short_title,
                             [
-                                ("Status", "Downloading"),
-                                ("Downloaded", format_bytes(cur_bytes)),
-                                ("Speed", f"{format_bytes(speed)}/s"),
+                                ("Downloaded", dl_str),
+                                ("Speed", f"{format_bytes(speed)}/s (avg {format_bytes(avg_speed)}/s)"),
                                 ("Elapsed", format_duration_sec(elapsed)),
+                                ("ETA", eta_str),
                                 ("Quality", quality.upper()),
                             ],
-                            bar_line=f"{bar}  {format_bytes(speed)}/s",
+                            bar_line=bar_lbl,
                         )
                         await safe_edit(status, text, parse_mode="html", buttons=cancel_btn)
 
@@ -3931,11 +4022,20 @@ async def run_download_job(
                 try:
                     dl_q = "best" if quality == "mp3" else quality
                     fast_file = await asyncio.wait_for(
-                        parallel_download_video(video, dl_q, tmp_path, norm_url),
+                        parallel_download_video(video, dl_q, tmp_path, norm_url, size_holder=dl_meta_state),
                         timeout=DOWNLOAD_TIMEOUT_SEC,
                     )
                     if fast_file is None:
-                        config = DownloadConfigRAW(quality=dl_q, path=tmpdir)
+                        cfg_kwargs: dict[str, Any] = {"quality": dl_q, "path": tmpdir}
+                        try:
+                            sig = inspect.signature(DownloadConfigRAW)
+                            if "callback" in sig.parameters:
+                                cfg_kwargs["callback"] = _dl_cb
+                            elif "progress_callback" in sig.parameters:
+                                cfg_kwargs["progress_callback"] = _dl_cb
+                        except Exception:  # noqa: BLE001
+                            pass
+                        config = DownloadConfigRAW(**cfg_kwargs)
                         await asyncio.wait_for(video.download(config), timeout=DOWNLOAD_TIMEOUT_SEC)
                 finally:
                     stop_poll.set()
@@ -4440,7 +4540,12 @@ async def main() -> None:
             return
         favs = store.user(event.sender_id)["favorites"]
         if not favs:
-            await event.respond("⭐ No favorites saved yet. Tap <b>Save</b> on any video preview!", parse_mode="html")
+            await event.respond(
+                with_dev_footer("⭐ <b>Favorites</b>\n\n<blockquote>No favorites saved yet. Tap <b>⭐ Save</b> on any video preview!</blockquote>"),
+                parse_mode="html",
+                buttons=[[Button.inline(t_str(event.sender_id, "back_home"), data=b"menu:home")]],
+                link_preview=False,
+            )
             return
         await send_paginated_list(bot, event.chat_id, event.sender_id, "⭐ Favorites", favs)
 
@@ -4646,7 +4751,7 @@ async def main() -> None:
         if not is_admin(event.sender_id):
             return
         text, buttons = render_admin_users(0)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/user(?:@\w+)?(?:\s+(\d+))?$"))
     async def on_user_inspect(event: Any) -> None:
@@ -4657,7 +4762,7 @@ async def main() -> None:
             await event.respond("Usage: <code>/user &lt;user_id&gt;</code>", parse_mode="html")
             return
         text, buttons = render_admin_user_detail(int(target), 0)
-        await event.respond(text, parse_mode="html", buttons=buttons)
+        await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/vip(?:@\w+)?(?:\s+(\d+))?$"))
     async def on_vip(event: Any) -> None:
@@ -5973,15 +6078,23 @@ async def main() -> None:
             await safe_answer(event, f"Generating {'GIF' if mode == 'gif' else '3x3 Grid'} preview…")
             status_m = await bot.send_message(event.chat_id, f"🎞 <b>Generating {'5s GIF' if mode == 'gif' else '3x3 Contact Sheet'} preview…</b>", parse_mode="html")
             try:
+                norm_pv_url = normalize_url(url)
                 async with _get_sem(api_semaphore, API_CONCURRENCY):
-                    video = await asyncio.wait_for(api_client.get_video(normalize_url(url)), timeout=30)
-                stream_url = await resolve_direct_stream_url(video, "best")
-                if not stream_url:
-                    raise RuntimeError("Direct stream URL unavailable for instant preview.")
+                    video = await asyncio.wait_for(api_client.get_video(norm_pv_url), timeout=30)
+                stream_url = await resolve_direct_stream_url(video, "360", page_url=norm_pv_url)
                 with tempfile.TemporaryDirectory(prefix="hqprev_") as td:
                     ext = "gif" if mode == "gif" else "jpg"
                     out_p = Path(td) / f"preview.{ext}"
-                    await run_in_io_pool(generate_preview_media_sync, stream_url, mode, out_p)
+                    source_input = stream_url
+                    if not source_input:
+                        await safe_edit(status_m, "⏳ <b>Fetching low-res clip for preview…</b>", parse_mode="html")
+                        pv_cfg = DownloadConfigRAW(quality="360", path=td)
+                        await asyncio.wait_for(video.download(pv_cfg), timeout=180)
+                        local_vid = find_video_file(Path(td))
+                        if local_vid is None:
+                            raise RuntimeError("Could not retrieve video for preview.")
+                        source_input = str(local_vid)
+                    await run_in_io_pool(generate_preview_media_sync, source_input, mode, out_p)
                     await bot.send_file(
                         event.chat_id,
                         str(out_p),
@@ -6153,8 +6266,11 @@ async def main() -> None:
             tl_types.BotCommand(command="audio", description="Extract MP3 audio from URL"),
             tl_types.BotCommand(command="top", description="Browse top videos"),
             tl_types.BotCommand(command="random", description="Get a random video"),
+            tl_types.BotCommand(command="favorites", description="View saved favorites"),
+            tl_types.BotCommand(command="history", description="Recent downloads"),
             tl_types.BotCommand(command="settings", description="Customize bot settings"),
             tl_types.BotCommand(command="premium", description="Pro plans (Telegram Stars)"),
+            tl_types.BotCommand(command="refer", description="Invite friends & earn Pro"),
             tl_types.BotCommand(command="watchlist", description="Manage actress alerts"),
             tl_types.BotCommand(command="leaderboard", description="Top downloaders"),
             tl_types.BotCommand(command="stats", description="Server & engine status"),
